@@ -7,6 +7,7 @@ import io.horizontalsystems.thorchainkit.network.BroadcastRequest
 import io.horizontalsystems.thorchainkit.network.BroadcastResponse
 import io.horizontalsystems.thorchainkit.network.ConstantsResponse
 import io.horizontalsystems.thorchainkit.network.NodeInfoResponse
+import io.horizontalsystems.thorchainkit.network.NodeResponse
 import io.horizontalsystems.thorchainkit.network.ThornodeApi
 import io.horizontalsystems.thorchainkit.network.TxByHashResponse
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -29,6 +30,9 @@ open class FakeThornodeApi : ThornodeApi {
 
     override suspend fun lastBlock(protocol: String): List<JsonObject> =
         throw NotImplementedError("lastBlock")
+
+    override suspend fun node(protocol: String, address: String): NodeResponse =
+        throw NotImplementedError("node")
 
     override suspend fun nodeInfo(): NodeInfoResponse =
         throw NotImplementedError("nodeInfo")

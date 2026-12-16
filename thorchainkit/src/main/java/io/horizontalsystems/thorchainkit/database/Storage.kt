@@ -1,6 +1,7 @@
 package io.horizontalsystems.thorchainkit.database
 
 import io.horizontalsystems.thorchainkit.models.Balance
+import io.horizontalsystems.thorchainkit.models.Bond
 import io.horizontalsystems.thorchainkit.models.LastBlockHeight
 import io.horizontalsystems.thorchainkit.models.Transaction
 import io.horizontalsystems.thorchainkit.models.TransactionSyncState
@@ -8,7 +9,7 @@ import java.math.BigInteger
 
 class Storage(
     private val database: MainDatabase
-) : TransactionSyncerStorage {
+) : TransactionSyncerStorage, BondStorage {
 
     fun getLastBlockHeight(): Long? {
         return database.lastBlockHeightDao().getLastBlockHeight()?.height
@@ -29,6 +30,19 @@ class Storage(
     fun saveBalances(balances: List<Balance>) {
         database.balanceDao().insert(balances)
         database.balanceDao().deleteExcept(balances.map { it.denom })
+    }
+
+    override fun getBonds(): List<Bond> {
+        return database.bondDao().getAll()
+    }
+
+    override fun saveBonds(bonds: List<Bond>) {
+        if (bonds.isEmpty()) {
+            database.bondDao().deleteAll()
+        } else {
+            database.bondDao().insert(bonds)
+            database.bondDao().deleteExcept(bonds.map { it.nodeAddress })
+        }
     }
 
     fun getTransactions(fromTimestamp: Long?, limit: Int?): List<Transaction> {

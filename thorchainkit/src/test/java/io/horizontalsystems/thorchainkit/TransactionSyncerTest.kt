@@ -123,4 +123,92 @@ class TransactionSyncerTest {
 
         assertEquals(null, TransactionSyncer.fromMidgardAction(action))
     }
+
+    // real mainnet Midgard bond action: the RUNE moves from the wallet to the bond module
+    private val bondActionJson = """
+        {
+          "date": "1741724296623442807",
+          "height": "20222318",
+          "in": [
+            {
+              "address": "thor1gldel9ltf7tlmfrtuual8f05z20ds00kwpmr7a",
+              "coins": [{"amount": "31300000000000", "asset": "THOR.RUNE"}],
+              "txID": "3E3A53562C42B360D70749099FD8D10146736BC59C3A01BD124780C26E5466B6"
+            }
+          ],
+          "metadata": {
+            "bond": {
+              "memo": "BOND:thor1wd59r6pn0fdaxpu2vcgjypfzr9qh34rhml07ns",
+              "nodeAddress": "thor1wd59r6pn0fdaxpu2vcgjypfzr9qh34rhml07ns"
+            }
+          },
+          "out": [
+            {
+              "address": "thor17gw75axcnr8747pkanye45pnrwk7p9c3cqncsv",
+              "coins": [{"amount": "31300000000000", "asset": "THOR.RUNE"}],
+              "txID": "3E3A53562C42B360D70749099FD8D10146736BC59C3A01BD124780C26E5466B6"
+            }
+          ],
+          "pools": [],
+          "status": "success",
+          "type": "bond"
+        }
+    """
+
+    // real mainnet Midgard unbond action: the wallet sends no coins, and the returned
+    // amount is reported on the bond module's side, not as a transfer to the wallet
+    private val unbondActionJson = """
+        {
+          "date": "1732185821288143719",
+          "height": "18672165",
+          "in": [
+            {
+              "address": "thor1gldel9ltf7tlmfrtuual8f05z20ds00kwpmr7a",
+              "coins": [],
+              "txID": "099CA5A8DAB32E5FFA00BB91BF58A3081A4C2AA790DCB093BDB500AB40F783B5"
+            }
+          ],
+          "metadata": {
+            "bond": {
+              "memo": "UNBOND:thor1xunmf33a4jl8tatf6y90c886g8q6wwh5dh4yp3:10000000000000",
+              "nodeAddress": "thor1xunmf33a4jl8tatf6y90c886g8q6wwh5dh4yp3"
+            }
+          },
+          "out": [
+            {
+              "address": "thor17gw75axcnr8747pkanye45pnrwk7p9c3cqncsv",
+              "coins": [{"amount": "10000000000000", "asset": "THOR.RUNE"}],
+              "txID": "099CA5A8DAB32E5FFA00BB91BF58A3081A4C2AA790DCB093BDB500AB40F783B5"
+            }
+          ],
+          "pools": [],
+          "status": "success",
+          "type": "unbond"
+        }
+    """
+
+    @Test
+    fun fromMidgardAction_bond() {
+        val action = Gson().fromJson(bondActionJson, MidgardAction::class.java)
+        val transaction = TransactionSyncer.fromMidgardAction(action)!!
+
+        assertEquals("bond", transaction.type)
+        assertEquals("BOND:thor1wd59r6pn0fdaxpu2vcgjypfzr9qh34rhml07ns", transaction.memo)
+        assertEquals(1, transaction.incoming.size)
+        assertEquals("thor1gldel9ltf7tlmfrtuual8f05z20ds00kwpmr7a", transaction.incoming[0].address)
+        assertEquals(BigInteger("31300000000000"), transaction.incoming[0].amount)
+    }
+
+    @Test
+    fun fromMidgardAction_unbond() {
+        val action = Gson().fromJson(unbondActionJson, MidgardAction::class.java)
+        val transaction = TransactionSyncer.fromMidgardAction(action)!!
+
+        assertEquals("099CA5A8DAB32E5FFA00BB91BF58A3081A4C2AA790DCB093BDB500AB40F783B5", transaction.hash)
+        assertEquals("unbond", transaction.type)
+        assertEquals("UNBOND:thor1xunmf33a4jl8tatf6y90c886g8q6wwh5dh4yp3:10000000000000", transaction.memo)
+        assertEquals(0, transaction.incoming.size)
+        assertEquals(1, transaction.outgoing.size)
+        assertEquals(BigInteger("10000000000000"), transaction.outgoing[0].amount)
+    }
 }

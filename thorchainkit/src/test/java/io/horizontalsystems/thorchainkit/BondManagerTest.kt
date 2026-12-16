@@ -1,0 +1,285 @@
+package io.horizontalsystems.thorchainkit
+
+import io.horizontalsystems.thorchainkit.account.BondManager
+import io.horizontalsystems.thorchainkit.database.BondStorage
+import io.horizontalsystems.thorchainkit.models.Bond
+import io.horizontalsystems.thorchainkit.models.NodeStatus
+import io.horizontalsystems.thorchainkit.network.ActionsResponse
+import io.horizontalsystems.thorchainkit.network.BondsResponse
+import io.horizontalsystems.thorchainkit.network.InvalidProviderResponse
+import io.horizontalsystems.thorchainkit.network.MidgardApi
+import io.horizontalsystems.thorchainkit.network.MidgardProvider
+import io.horizontalsystems.thorchainkit.network.Network
+import io.horizontalsystems.thorchainkit.network.NodeResponse
+import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import java.math.BigInteger
+
+private const val WALLET = "thor1gldel9ltf7tlmfrtuual8f05z20ds00kwpmr7a"
+private const val OPERATOR = "thor1tfm4q8u57qzsznpvh02s8j483aga63cl02k6jt"
+private const val NODE_A = "thor10czf2s89h79fsjmqqck85cdqeq536hw5ngz4lt"
+private const val NODE_B = "thor1wd59r6pn0fdaxpu2vcgjypfzr9qh34rhml07ns"
+
+private class BondsFakeApi(var answer: () -> BondsResponse) : MidgardApi {
+    override suspend fun actions(address: String, limit: Int, nextPageToken: String?, txId: String?): ActionsResponse =
+        throw NotImplementedError("actions")
+
+    override suspend fun bonds(address: String): BondsResponse = answer()
+}
+
+// answers per node address; a missing entry is a node the provider cannot be asked about
+private class NodesFakeApi(val nodes: MutableMap<String, NodeResponse> = mutableMapOf()) : FakeThornodeApi() {
+    override suspend fun node(protocol: String, address: String): NodeResponse =
+        nodes[address] ?: throw IOException("thornode down")
+}
+
+private class FakeBondStorage(var stored: List<Bond> = emptyList()) : BondStorage {
+    var saves = 0
+
+    override fun getBonds(): List<Bond> = stored
+    override fun saveBonds(bonds: List<Bond>) {
+        saves++
+        stored = bonds
+    }
+}
+
+private fun midgard(vararg nodes: BondsResponse.BondNode, address: String? = WALLET) =
+    BondsResponse(address, nodes.toList())
+
+private fun node(address: String, status: String, walletBond: String?, operator: String = OPERATOR) = NodeResponse(
+    nodeAddress = address,
+    status = status,
+    nodeOperatorAddress = operator,
+    totalBond = "70558815523299",
+    bondProviders = NodeResponse.BondProviders(
+        nodeOperatorFee = "2000",
+        providers = listOfNotNull(
+            NodeResponse.Provider(OPERATOR, "293064120"),
+            walletBond?.let { NodeResponse.Provider(WALLET, it) }
+        )
+    )
+)
+
+private fun notANode(address: String) = NodeResponse(
+    nodeAddress = address,
+    status = "Unknown",
+    nodeOperatorAddress = "",
+    totalBond = "0",
+    bondProviders = NodeResponse.BondProviders("0", null)
+)
+
+class BondManagerTest {
+
+    private fun manager(midgard: MidgardApi, thornode: NodesFakeApi, storage: BondStorage) = BondManager(
+        WALLET,
+        Network.Mainnet,
+        MidgardProvider(listOf(midgard)),
+        ThornodeApiProvider(listOf(thornode)),
+        storage
+    )
+
+    private val midgardDown = BondsFakeApi { throw IOException("midgard down") }
+
+    @Test
+    fun init_readsStoredBonds() {
+        val storage = FakeBondStorage(listOf(Bond(NODE_A, BigInteger.TEN, "Active")))
+
+        val manager = manager(midgardDown, NodesFakeApi(), storage)
+
+        assertEquals(BigInteger.TEN, manager.totalBonded)
+    }
+
+    @Test
+    fun sync_storesBondsPerNode() = runBlocking {
+        val storage = FakeBondStorage()
+        val midgard = BondsFakeApi {
+            midgard(
+                BondsResponse.BondNode(NODE_A, "59573523", "Active"),
+                BondsResponse.BondNode(NODE_B, "100000000", "Standby")
+            )
+        }
+        val thornode = NodesFakeApi(
+            mutableMapOf(
+                NODE_A to node(NODE_A, "Active", "59573523"),
+                NODE_B to node(NODE_B, "Standby", "100000000")
+            )
+        )
+        val manager = manager(midgard, thornode, storage)
+
+        manager.sync()
+
+        assertEquals(2, manager.bonds.size)
+        assertEquals(BigInteger("159573523"), manager.totalBonded)
+        assertEquals(NodeStatus.Standby, manager.bonds.first { it.nodeAddress == NODE_B }.nodeStatus)
+        assertEquals(manager.bonds, storage.stored)
+        assertEquals(manager.bonds, manager.bondsFlow.value)
+    }
+
+    // Midgard is an indexer and can run minutes behind: right after a bond it still
+    // reports the old amount, and the node already has the new one
+    @Test
+    fun sync_amountAndStatusComeFromTheNode() = runBlocking {
+        val midgard = BondsFakeApi { midgard(BondsResponse.BondNode(NODE_A, "0", "Whitelisted")) }
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Standby", "100000000")))
+        val manager = manager(midgard, thornode, FakeBondStorage())
+
+        manager.sync()
+
+        assertEquals(listOf(Bond(NODE_A, BigInteger("100000000"), "Standby")), manager.bonds)
+    }
+
+    // a node the indexer has not listed yet, bonded to moments ago
+    @Test
+    fun track_keepsANodeTheIndexerDoesNotListYet() = runBlocking {
+        val storage = FakeBondStorage()
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Whitelisted", "100000000")))
+        val manager = manager(BondsFakeApi { midgard() }, thornode, storage)
+
+        manager.track(NODE_A)
+        assertEquals(listOf(Bond(NODE_A, BigInteger.ZERO, "Unknown")), manager.bonds)
+
+        manager.sync()
+
+        assertEquals(listOf(Bond(NODE_A, BigInteger("100000000"), "Whitelisted")), manager.bonds)
+        assertEquals(manager.bonds, storage.stored)
+    }
+
+    @Test
+    fun track_knownNodeIsLeftAlone() = runBlocking {
+        val stored = listOf(Bond(NODE_A, BigInteger.TEN, "Active"))
+        val manager = manager(midgardDown, NodesFakeApi(), FakeBondStorage(stored))
+
+        manager.track(NODE_A)
+
+        assertEquals(stored, manager.bonds)
+    }
+
+    // the bond never went through, or the operator removed the provider: neither the
+    // indexer nor the node connects the address to it
+    @Test
+    fun sync_dropsANodeNeitherSourceConnectsToTheAddress() = runBlocking {
+        val storage = FakeBondStorage(listOf(Bond(NODE_A, BigInteger.ZERO, "Unknown")))
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Whitelisted", walletBond = null)))
+        val manager = manager(BondsFakeApi { midgard() }, thornode, storage)
+
+        manager.sync()
+
+        assertTrue(manager.bonds.isEmpty())
+        assertTrue(storage.stored.isEmpty())
+    }
+
+    @Test
+    fun sync_dropsAStoredAddressThatIsNotANode() = runBlocking {
+        val storage = FakeBondStorage(listOf(Bond(NODE_A, BigInteger.ZERO, "Unknown")))
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to notANode(NODE_A)))
+        val manager = manager(BondsFakeApi { midgard() }, thornode, storage)
+
+        manager.sync()
+
+        assertTrue(manager.bonds.isEmpty())
+    }
+
+    // an operator that bonded before provider lists existed is not on its node's list;
+    // the indexer's amount is the only one there is
+    @Test
+    fun sync_keepsTheIndexersAmountWhenTheNodeDoesNotListTheAddress() = runBlocking {
+        val midgard = BondsFakeApi { midgard(BondsResponse.BondNode(NODE_A, "200000000", "Whitelisted")) }
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Standby", walletBond = null)))
+        val manager = manager(midgard, thornode, FakeBondStorage())
+
+        manager.sync()
+
+        assertEquals(listOf(Bond(NODE_A, BigInteger("200000000"), "Standby")), manager.bonds)
+    }
+
+    // an indexer outage must neither fail the caller's sync nor freeze the amounts
+    @Test
+    fun sync_midgardDown_knownNodesStillFollowTheNode() = runBlocking {
+        val storage = FakeBondStorage(listOf(Bond(NODE_A, BigInteger.TEN, "Active")))
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Standby", "25")))
+        val manager = manager(midgardDown, thornode, storage)
+
+        manager.sync()
+
+        assertEquals(listOf(Bond(NODE_A, BigInteger("25"), "Standby")), manager.bonds)
+    }
+
+    @Test
+    fun sync_midgardMalformed_keepsLastKnownBonds() = runBlocking {
+        val stored = listOf(Bond(NODE_A, BigInteger.TEN, "Active"))
+        val midgard = BondsFakeApi { midgard(BondsResponse.BondNode(NODE_A, "abc", "Active")) }
+        val manager = manager(midgard, NodesFakeApi(), FakeBondStorage(stored))
+
+        manager.sync()
+
+        assertEquals(stored, manager.bonds)
+    }
+
+    @Test
+    fun sync_thornodeDown_fallsBackToTheIndexer() = runBlocking {
+        val midgard = BondsFakeApi { midgard(BondsResponse.BondNode(NODE_A, "59573523", "Active")) }
+        val manager = manager(midgard, NodesFakeApi(), FakeBondStorage())
+
+        manager.sync()
+
+        assertEquals(listOf(Bond(NODE_A, BigInteger("59573523"), "Active")), manager.bonds)
+    }
+
+    @Test
+    fun sync_bothDown_keepsLastKnownBonds() = runBlocking {
+        val stored = listOf(Bond(NODE_A, BigInteger.TEN, "Active"))
+        val storage = FakeBondStorage(stored)
+        val manager = manager(midgardDown, NodesFakeApi(), storage)
+
+        manager.sync()
+
+        assertEquals(stored, manager.bonds)
+        assertEquals(0, storage.saves)
+    }
+
+    // everything was unbonded and the operator removed the provider
+    @Test
+    fun sync_emptyEverywhereClearsStoredBonds() = runBlocking {
+        val storage = FakeBondStorage(listOf(Bond(NODE_A, BigInteger.TEN, "Standby")))
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Standby", walletBond = null)))
+        val manager = manager(BondsFakeApi { midgard() }, thornode, storage)
+
+        manager.sync()
+
+        assertTrue(manager.bonds.isEmpty())
+        assertTrue(storage.stored.isEmpty())
+        assertEquals(BigInteger.ZERO, manager.totalBonded)
+    }
+
+    @Test
+    fun sync_cancellationPropagates() {
+        val manager = manager(BondsFakeApi { throw CancellationException("stopped") }, NodesFakeApi(), FakeBondStorage())
+
+        assertThrows(CancellationException::class.java) {
+            runBlocking { manager.sync() }
+        }
+    }
+
+    @Test
+    fun fetchBonds_rejectsMalformedResponses() {
+        fun fetch(answer: () -> BondsResponse) = runBlocking {
+            MidgardProvider(listOf(BondsFakeApi(answer))).fetchBonds(WALLET)
+        }
+
+        // a response about another address must never be shown as this wallet's bond
+        assertThrows(InvalidProviderResponse::class.java) {
+            fetch { midgard(BondsResponse.BondNode(NODE_A, "1", "Active"), address = NODE_B) }
+        }
+        assertThrows(InvalidProviderResponse::class.java) { fetch { BondsResponse(WALLET, null) } }
+        assertThrows(InvalidProviderResponse::class.java) { fetch { midgard(BondsResponse.BondNode(null, "1", "Active")) } }
+        assertThrows(InvalidProviderResponse::class.java) { fetch { midgard(BondsResponse.BondNode(NODE_A, null, "Active")) } }
+        assertThrows(InvalidProviderResponse::class.java) { fetch { midgard(BondsResponse.BondNode(NODE_A, "-5", "Active")) } }
+        assertThrows(InvalidProviderResponse::class.java) { fetch { midgard(BondsResponse.BondNode(NODE_A, "1", null)) } }
+    }
+}

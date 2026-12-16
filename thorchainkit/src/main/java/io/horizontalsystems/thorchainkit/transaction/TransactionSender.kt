@@ -39,6 +39,20 @@ class TransactionSender internal constructor(
         return signAndBroadcast(listOf(message), "", TxBuilder.DEPOSIT_GAS_LIMIT, signer)
     }
 
+    // the sender must already be the node's operator or one of its whitelisted bond
+    // providers, otherwise the transaction fails on-chain
+    suspend fun bond(nodeAddress: Address, amount: BigInteger, signer: Signer): String {
+        require(amount.signum() > 0) { "Bond amount must be positive: $amount" }
+
+        return deposit(network.assetResolver.assetFor(network.nativeDenom), amount, BondMemo.bond(nodeAddress), signer)
+    }
+
+    // The amount travels in the memo; thornode rejects an UNBOND that carries coins.
+    // Amount 0 unbonds everything. Fails on-chain while the node is active or ready.
+    suspend fun unbond(nodeAddress: Address, amount: BigInteger, signer: Signer): String {
+        return deposit(network.assetResolver.assetFor(network.nativeDenom), BigInteger.ZERO, BondMemo.unbond(nodeAddress, amount), signer)
+    }
+
     private suspend fun signAndBroadcast(
         messages: List<com.google.protobuf.Any>,
         memo: String,

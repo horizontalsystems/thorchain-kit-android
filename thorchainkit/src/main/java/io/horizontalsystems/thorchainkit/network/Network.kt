@@ -25,7 +25,10 @@ enum class Network(
     // chain tag used in fully-qualified asset identifiers, e.g. "THOR" in THOR.RUNE
     val assetChainTag: String,
     // per-chain denom <-> Asset translation strategy
-    val assetResolver: AssetResolver
+    val assetResolver: AssetResolver,
+    // whether the kit's node bonding (BOND/UNBOND of the native asset, bonds from Midgard)
+    // applies: Maya bonds liquidity units instead, which the kit does not model
+    val supportsBonding: Boolean
 ) {
     Mainnet(
         id = 1,
@@ -43,7 +46,8 @@ enum class Network(
         nativeDenom = "rune",
         decimals = 8,
         assetChainTag = "THOR",
-        assetResolver = ThorchainAssetResolver
+        assetResolver = ThorchainAssetResolver,
+        supportsBonding = true
     ),
     // Public stagenet endpoints are in transition (Nine Realms endpoints are gone,
     // new URLs not yet published) — override base URLs via ThorchainKit until then
@@ -62,7 +66,8 @@ enum class Network(
         nativeDenom = "rune",
         decimals = 8,
         assetChainTag = "THOR",
-        assetResolver = ThorchainAssetResolver
+        assetResolver = ThorchainAssetResolver,
+        supportsBonding = true
     ),
     // Maya Protocol (mayanode, a thornode fork). Reuses SLIP-44 coin type 931; the "maya"
     // address prefix keeps it distinct from THORChain. Settlement asset is CACAO (10 decimals).
@@ -81,6 +86,7 @@ enum class Network(
         nativeDenom = "cacao",
         decimals = 10,
         assetChainTag = "MAYA",
-        assetResolver = MayaAssetResolver
+        assetResolver = MayaAssetResolver,
+        supportsBonding = false
     )
 }

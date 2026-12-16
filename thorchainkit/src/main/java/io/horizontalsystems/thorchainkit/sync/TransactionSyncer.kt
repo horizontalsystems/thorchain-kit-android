@@ -9,6 +9,7 @@ import io.horizontalsystems.thorchainkit.network.ActionTx
 import io.horizontalsystems.thorchainkit.network.InvalidProviderResponse
 import io.horizontalsystems.thorchainkit.network.MidgardAction
 import io.horizontalsystems.thorchainkit.network.MidgardProvider
+import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,13 +21,21 @@ import java.math.BigInteger
 class TransactionSyncer(
     private val address: String,
     private val midgardProvider: MidgardProvider,
-    private val storage: TransactionSyncerStorage
+    private val storage: TransactionSyncerStorage,
+    // settles transactions the kit sent itself when Midgard never reports them; without
+    // it they are only ever resolved by Midgard
+    private val thornodeApiProvider: ThornodeApiProvider? = null,
+    private val currentTime: () -> Long = { System.currentTimeMillis() / 1000 }
 ) {
 
     companion object {
         private const val PAGE_LIMIT = 50
         private const val MAX_PAGES = 20
         private const val PENDING_REFRESH_LIMIT = 10
+
+        // An accepted transaction is included within a block or two. One the node still
+        // does not know after this long is not going to be.
+        private const val SENT_NOT_FOUND_TIMEOUT = 30 * 60L
 
         // Midgard data is untrusted input: every required field is checked and a
         // malformed action surfaces as a typed InvalidProviderResponse instead of
@@ -112,6 +121,16 @@ class TransactionSyncer(
 
     private val _transactionsFlow = MutableSharedFlow<List<Transaction>>(replay = 0, extraBufferCapacity = 10)
     val transactionsFlow: SharedFlow<List<Transaction>> = _transactionsFlow
+
+    // Records a transaction the kit has just broadcast, so it shows in the history at
+    // once instead of when Midgard — an indexer that can run minutes behind — gets to
+    // it. Midgard's own record replaces this one (same hash) as soon as it exists.
+    suspend fun addSent(transaction: Transaction) {
+        require(transaction.isSentLocally) { "Not a locally sent transaction: ${transaction.hash}" }
+
+        storage.saveTransactions(listOf(transaction))
+        _transactionsFlow.emit(listOf(transaction))
+    }
 
     suspend fun sync() {
         _syncStateFlow.update { SyncState.Syncing() }
@@ -222,16 +241,49 @@ class TransactionSyncer(
         stale.forEach { pending ->
             val (actions, _) = midgardProvider.fetchActions(address, limit = 10, txId = pending.hash)
 
-            actions.mapNotNull { fromMidgardAction(it) }
+            val found = actions.mapNotNull { fromMidgardAction(it) }
                 .filter { it.hash.equals(pending.hash, ignoreCase = true) }
                 // normalize to the stored hash: it is the primary key, and a REPLACE
                 // under different casing would duplicate the row instead of updating it
-                .forEach { refreshed.add(it.copy(hash = pending.hash)) }
+                .map { it.copy(hash = pending.hash) }
+
+            refreshed.addAll(found)
+
+            if (found.isEmpty() && pending.isSentLocally) {
+                failedOnChain(pending)?.let { refreshed.add(it) }
+            }
         }
 
         if (refreshed.isNotEmpty()) {
             storage.saveTransactions(refreshed)
             _transactionsFlow.emit(refreshed)
         }
+    }
+
+    // Midgard only indexes what a transaction did. One that was included but failed to
+    // execute did nothing, so Midgard never reports it and the record the kit made when
+    // sending would stay pending forever. The node knows the outcome. Returns the record
+    // marked failed, or null while the outcome is still open.
+    //
+    // A wrong "failed" corrects itself: if Midgard reports the transaction after all,
+    // its record replaces this one.
+    private suspend fun failedOnChain(sent: Transaction): Transaction? {
+        val thornodeApiProvider = thornodeApiProvider ?: return null
+
+        val tx = try {
+            thornodeApiProvider.fetchTransaction(sent.hash)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            return null
+        }
+
+        val failed = when {
+            tx == null -> currentTime() - sent.timestamp > SENT_NOT_FOUND_TIMEOUT
+            // never treat a missing code as an outcome
+            else -> tx.code != null && tx.code != 0
+        }
+
+        return if (failed) sent.copy(status = Transaction.STATUS_FAILED) else null
     }
 }

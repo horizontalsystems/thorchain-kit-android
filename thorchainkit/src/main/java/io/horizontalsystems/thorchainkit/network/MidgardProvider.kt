@@ -1,9 +1,11 @@
 package io.horizontalsystems.thorchainkit.network
 
+import io.horizontalsystems.thorchainkit.models.Bond
 import kotlinx.coroutines.CancellationException
 import retrofit2.HttpException
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import java.math.BigInteger
 import java.net.URL
 
 // the api list is the injection point for tests; real instances come from `create`.
@@ -18,17 +20,58 @@ class MidgardProvider internal constructor(
         limit: Int = 50,
         nextPageToken: String? = null,
         txId: String? = null
-    ): Pair<List<MidgardAction>, String?> {
+    ): Pair<List<MidgardAction>, String?> =
+        withFailover { api ->
+            val response = api.actions(address, limit, nextPageToken, txId)
+            val actions = response.actions
+                ?: throw InvalidProviderResponse("actions: missing 'actions' field")
+
+            Pair(actions, response.meta?.nextPageToken?.takeIf { it.isNotEmpty() })
+        }
+
+    // the address's bond on every node it bonded to; empty when it has none
+    suspend fun fetchBonds(address: String): List<Bond> =
+        withFailover { api ->
+            val response = api.bonds(address)
+
+            // the response must be about the address we asked for
+            if (response.address != address) {
+                throw InvalidProviderResponse("bonds: address mismatch: ${response.address}, expected: $address")
+            }
+
+            val nodes = response.nodes
+                ?: throw InvalidProviderResponse("bonds: missing 'nodes' field")
+
+            nodes.map { node ->
+                val amountString = node.bond
+                    ?: throw InvalidProviderResponse("bonds: missing bond")
+                val amount = try {
+                    BigInteger(amountString)
+                } catch (error: NumberFormatException) {
+                    throw InvalidProviderResponse("bonds: invalid bond: $amountString")
+                }
+                if (amount.signum() < 0) {
+                    throw InvalidProviderResponse("bonds: negative bond: $amountString")
+                }
+
+                Bond(
+                    nodeAddress = node.address?.takeIf { it.isNotEmpty() }
+                        ?: throw InvalidProviderResponse("bonds: missing node address"),
+                    amount = amount,
+                    status = node.status
+                        ?: throw InvalidProviderResponse("bonds: missing status")
+                )
+            }
+        }
+
+    private suspend fun <T> withFailover(block: suspend (MidgardApi) -> T): T {
         var lastError: Throwable? = null
 
         apis.forEach { api ->
             try {
-                val response = api.actions(address, limit, nextPageToken, txId)
-                val actions = response.actions
-                    ?: throw InvalidProviderResponse("actions: missing 'actions' field")
-
-                return Pair(actions, response.meta?.nextPageToken?.takeIf { it.isNotEmpty() })
+                return block(api)
             } catch (error: HttpException) {
+                // client errors are definitive answers, not provider outages
                 if (error.code() < 500) throw error
                 lastError = error
             } catch (error: CancellationException) {

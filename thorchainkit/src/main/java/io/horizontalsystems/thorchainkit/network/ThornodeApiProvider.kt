@@ -3,7 +3,10 @@ package io.horizontalsystems.thorchainkit.network
 import com.google.gson.JsonObject
 import io.horizontalsystems.thorchainkit.models.AccountInfo
 import io.horizontalsystems.thorchainkit.models.Address
+import io.horizontalsystems.thorchainkit.models.BondProvider
 import io.horizontalsystems.thorchainkit.models.DenomBalance
+import io.horizontalsystems.thorchainkit.models.NodeInfo
+import io.horizontalsystems.thorchainkit.models.NodeStatus
 import io.horizontalsystems.thorchainkit.transaction.TxBuilder
 import kotlinx.coroutines.CancellationException
 import retrofit2.HttpException
@@ -73,6 +76,12 @@ class ThornodeApiProvider internal constructor(
             } catch (error: NumberFormatException) {
                 throw InvalidProviderResponse("lastblock: invalid height: $height")
             }
+        }
+
+    // null when the address is not a node
+    suspend fun fetchNode(address: Address): NodeInfo? =
+        withFailover { api ->
+            parseNodeInfo(api.node(protocolPath, address.toString()), address.toString())
         }
 
     suspend fun fetchChainId(): String =
@@ -194,6 +203,43 @@ class ThornodeApiProvider internal constructor(
                 throw InvalidProviderResponse("$context: negative amount: $string")
             }
             return amount
+        }
+
+        fun parseNodeInfo(node: NodeResponse, expectedAddress: String): NodeInfo? {
+            // the response must be about the node we asked for
+            if (node.nodeAddress != expectedAddress) {
+                throw InvalidProviderResponse("node: address mismatch: ${node.nodeAddress}, expected: $expectedAddress")
+            }
+
+            val status = NodeStatus.from(
+                node.status ?: throw InvalidProviderResponse("node: missing status")
+            )
+            if (status == NodeStatus.Unknown) return null
+
+            val bondProviders = node.bondProviders
+                ?: throw InvalidProviderResponse("node: missing bond_providers")
+
+            val operatorFee = bondProviders.nodeOperatorFee?.toIntOrNull()
+                ?: throw InvalidProviderResponse("node: invalid node_operator_fee: ${bondProviders.nodeOperatorFee}")
+            if (operatorFee !in 0..10_000) {
+                throw InvalidProviderResponse("node: node_operator_fee out of range: $operatorFee")
+            }
+
+            return NodeInfo(
+                address = expectedAddress,
+                status = status,
+                operatorAddress = node.nodeOperatorAddress?.takeIf { it.isNotEmpty() }
+                    ?: throw InvalidProviderResponse("node: missing node_operator_address"),
+                totalBond = parseAmount(node.totalBond, "node"),
+                operatorFeeBps = operatorFee,
+                providers = bondProviders.providers.orEmpty().map {
+                    BondProvider(
+                        address = it.bondAddress?.takeIf { address -> address.isNotEmpty() }
+                            ?: throw InvalidProviderResponse("node: missing bond_address"),
+                        bond = parseAmount(it.bond, "node")
+                    )
+                }
+            )
         }
 
         fun parseAccountInfo(account: JsonObject, expectedAddress: String? = null): AccountInfo {

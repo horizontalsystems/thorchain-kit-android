@@ -2,19 +2,25 @@ package io.horizontalsystems.thorchainkit
 
 import io.horizontalsystems.thorchainkit.ThorchainKit.SyncState
 import io.horizontalsystems.thorchainkit.database.TransactionSyncerStorage
+import io.horizontalsystems.thorchainkit.models.CoinTransfer
 import io.horizontalsystems.thorchainkit.models.Transaction
 import io.horizontalsystems.thorchainkit.network.ActionCoin
 import io.horizontalsystems.thorchainkit.network.ActionTx
 import io.horizontalsystems.thorchainkit.network.ActionsResponse
+import io.horizontalsystems.thorchainkit.network.BondsResponse
 import io.horizontalsystems.thorchainkit.network.MidgardAction
 import io.horizontalsystems.thorchainkit.network.MidgardApi
 import io.horizontalsystems.thorchainkit.network.MidgardProvider
+import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
+import io.horizontalsystems.thorchainkit.network.TxByHashResponse
+import io.horizontalsystems.thorchainkit.network.TxResponse
 import io.horizontalsystems.thorchainkit.sync.TransactionSyncer
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.math.BigInteger
 
 private const val WALLET = "thor1gm00vwsfcp48enm4uv9e5dhm37jtd0ye27wrx0"
 
@@ -53,6 +59,9 @@ private class FakeMidgardApi : MidgardApi {
         pageCalls++
         return pages[nextPageToken] ?: page(emptyList(), null)
     }
+
+    override suspend fun bonds(address: String): BondsResponse =
+        throw NotImplementedError("bonds")
 }
 
 private class FakeSyncerStorage : TransactionSyncerStorage {
@@ -227,4 +236,147 @@ class TransactionSyncerSyncTest {
         assertTrue(api.txIdCalls.isEmpty())
         assertEquals("pending", storage.transactions[hash]?.status)
     }
+
+    // ---- transactions the kit sent itself, recorded before Midgard knows them ----
+
+    private val now = 10_000L
+
+    private fun sentBond(hash: String = "5E27", timestamp: Long = now) = Transaction.sent(
+        hash = hash,
+        timestamp = timestamp,
+        type = Transaction.TYPE_BOND,
+        memo = "BOND:thor10czf2s89h79fsjmqqck85cdqeq536hw5ngz4lt",
+        incoming = listOf(CoinTransfer(WALLET, "THOR.RUNE", BigInteger("100000000"))),
+        outgoing = emptyList()
+    )
+
+    // what the node says about a transaction hash: a code, or 404 while it has no record
+    private class TxFakeApi(var code: Int?) : FakeThornodeApi() {
+        var calls = 0
+
+        override suspend fun transaction(hash: String): TxByHashResponse {
+            calls++
+            val code = code ?: throw httpException(404)
+            return TxByHashResponse(TxResponse(height = "100", txhash = hash, codespace = null, code = code, rawLog = null))
+        }
+    }
+
+    private fun syncer(api: FakeMidgardApi, storage: FakeSyncerStorage, thornode: FakeThornodeApi) =
+        TransactionSyncer(WALLET, MidgardProvider(listOf(api)), storage, ThornodeApiProvider(listOf(thornode))) { now }
+
+    @Test
+    fun addSent_isStoredAsPendingAtOnce() = runBlocking {
+        val storage = FakeSyncerStorage()
+
+        syncer(FakeMidgardApi(), storage, TxFakeApi(null)).addSent(sentBond())
+
+        val stored = storage.transactions.getValue("5E27")
+        assertTrue(stored.isPending)
+        assertTrue(stored.isSentLocally)
+        assertEquals("bond", stored.type)
+    }
+
+    // the indexer is behind and the node has not included it yet: nothing is decided
+    @Test
+    fun sync_sentTransactionNotIndexedYet_staysPending() = runBlocking {
+        val storage = FakeSyncerStorage()
+        val syncer = syncer(FakeMidgardApi(), storage, TxFakeApi(null))
+        syncer.addSent(sentBond())
+
+        syncer.sync()
+
+        assertTrue(storage.transactions.getValue("5E27").isPending)
+    }
+
+    // included and executed, the indexer just has not reached it
+    @Test
+    fun sync_sentTransactionSucceededOnChain_staysPendingUntilIndexed() = runBlocking {
+        val storage = FakeSyncerStorage()
+        val syncer = syncer(FakeMidgardApi(), storage, TxFakeApi(0))
+        syncer.addSent(sentBond())
+
+        syncer.sync()
+
+        assertTrue(storage.transactions.getValue("5E27").isPending)
+    }
+
+    @Test
+    fun sync_sentTransactionIndexed_isReplacedByMidgardsRecord() = runBlocking {
+        val api = FakeMidgardApi()
+        val storage = FakeSyncerStorage()
+        val thornode = TxFakeApi(0)
+        val syncer = syncer(api, storage, thornode)
+        syncer.addSent(sentBond())
+
+        api.pages[null] = page(listOf(action("5E27", now + 6)), null)
+        syncer.sync()
+
+        val stored = storage.transactions.getValue("5E27")
+        assertEquals("success", stored.status)
+        assertEquals(100L, stored.blockHeight)
+        assertEquals(false, stored.isSentLocally)
+        assertEquals(0, thornode.calls) // settled by the indexer, the node is not asked
+    }
+
+    // a transaction that was included but failed to execute did nothing, so the indexer
+    // never reports it: only the node can settle it
+    @Test
+    fun sync_sentTransactionFailedOnChain_isMarkedFailed() = runBlocking {
+        val storage = FakeSyncerStorage()
+        val syncer = syncer(FakeMidgardApi(), storage, TxFakeApi(99))
+        syncer.addSent(sentBond())
+
+        syncer.sync()
+
+        val stored = storage.transactions.getValue("5E27")
+        assertTrue(stored.isFailed)
+        assertEquals("bond", stored.type)
+        assertEquals("BOND:thor10czf2s89h79fsjmqqck85cdqeq536hw5ngz4lt", stored.memo)
+    }
+
+    @Test
+    fun sync_sentTransactionUnknownToTheNodeForTooLong_isMarkedFailed() = runBlocking {
+        val storage = FakeSyncerStorage()
+        val syncer = syncer(FakeMidgardApi(), storage, TxFakeApi(null))
+        syncer.addSent(sentBond(timestamp = now - 31 * 60))
+
+        syncer.sync()
+
+        assertTrue(storage.transactions.getValue("5E27").isFailed)
+    }
+
+    // a "failed" that turns out wrong corrects itself once the indexer reports the transaction
+    @Test
+    fun sync_wronglyFailedTransaction_isCorrectedByTheIndexer() = runBlocking {
+        val api = FakeMidgardApi()
+        val storage = FakeSyncerStorage()
+        val syncer = syncer(api, storage, TxFakeApi(null))
+        syncer.addSent(sentBond(timestamp = now - 31 * 60))
+        syncer.sync()
+        assertTrue(storage.transactions.getValue("5E27").isFailed)
+
+        api.pages[null] = page(listOf(action("5E27", now)), null)
+        syncer.sync()
+
+        assertEquals("success", storage.transactions.getValue("5E27").status)
+    }
+
+    // an action Midgard itself reports as pending (a swap awaiting its outbound) is not
+    // the kit's to settle through the node
+    @Test
+    fun sync_midgardPendingAction_isNotSettledThroughTheNode() = runBlocking {
+        val api = FakeMidgardApi()
+        val storage = FakeSyncerStorage()
+        val thornode = TxFakeApi(99)
+        api.pages[null] = page(listOf(action("AA", now, status = "pending")), null)
+        val syncer = syncer(api, storage, thornode)
+        syncer.sync()
+
+        api.pages[null] = page(emptyList(), null)
+        syncer.sync()
+
+        assertTrue(storage.transactions.getValue("AA").isPending)
+        assertEquals(0, thornode.calls)
+    }
 }
+

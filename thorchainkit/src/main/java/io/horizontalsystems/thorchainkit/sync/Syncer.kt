@@ -3,6 +3,7 @@ package io.horizontalsystems.thorchainkit.sync
 import io.horizontalsystems.thorchainkit.ThorchainKit.SyncError
 import io.horizontalsystems.thorchainkit.ThorchainKit.SyncState
 import io.horizontalsystems.thorchainkit.account.BalanceManager
+import io.horizontalsystems.thorchainkit.account.BondManager
 import io.horizontalsystems.thorchainkit.database.Storage
 import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
@@ -19,6 +20,8 @@ class Syncer(
     private val syncTimer: SyncTimer,
     private val thornodeApiProvider: ThornodeApiProvider,
     private val balanceManager: BalanceManager,
+    // null on networks without node bonding
+    private val bondManager: BondManager?,
     private val transactionSyncer: TransactionSyncer,
     private val storage: Storage
 ) : SyncTimer.Listener {
@@ -102,6 +105,8 @@ class Syncer(
             }
 
             balanceManager.handleBalances(thornodeApiProvider.fetchBalances(address))
+
+            bondManager?.sync()
 
             transactionSyncer.sync()
 

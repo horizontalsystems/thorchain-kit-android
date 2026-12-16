@@ -3,6 +3,7 @@ package io.horizontalsystems.thorchainkit.network
 import com.google.gson.JsonObject
 import com.google.gson.annotations.SerializedName
 import retrofit2.http.GET
+import retrofit2.http.Path
 import retrofit2.http.Query
 
 interface MidgardApi {
@@ -14,6 +15,9 @@ interface MidgardApi {
         @Query("nextPageToken") nextPageToken: String?,
         @Query("txid") txId: String?
     ): ActionsResponse
+
+    @GET("v2/bonds/{address}")
+    suspend fun bonds(@Path("address") address: String): BondsResponse
 }
 
 // Nullable DTO fields on purpose: Gson bypasses Kotlin null-safety, so malformed
@@ -50,3 +54,14 @@ data class ActionCoin(
     val asset: String?,
     val amount: String?
 )
+
+data class BondsResponse(
+    val address: String?,
+    val nodes: List<BondNode>?
+) {
+    data class BondNode(
+        val address: String?,
+        val bond: String?,
+        val status: String?
+    )
+}

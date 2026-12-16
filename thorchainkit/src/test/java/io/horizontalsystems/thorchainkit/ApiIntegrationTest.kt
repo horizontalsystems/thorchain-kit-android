@@ -56,6 +56,34 @@ class ApiIntegrationTest {
         assertEquals(null, thornode.fetchTransaction("0000000000000000000000000000000000000000000000000000000000000000"))
     }
 
+    // address with a long-standing bond on a mainnet node (as of 2026-12)
+    @Test
+    fun fetchBonds() = runBlocking {
+        val bonds = midgard.fetchBonds("thor1gldel9ltf7tlmfrtuual8f05z20ds00kwpmr7a")
+
+        assertTrue(bonds.isNotEmpty())
+        assertTrue(bonds.all { it.nodeAddress.startsWith("thor1") && it.amount.signum() >= 0 })
+    }
+
+    @Test
+    fun fetchBonds_none() = runBlocking {
+        assertTrue(midgard.fetchBonds(reserve.toString()).isEmpty())
+    }
+
+    @Test
+    fun fetchNode() = runBlocking {
+        val bond = midgard.fetchBonds("thor1gldel9ltf7tlmfrtuual8f05z20ds00kwpmr7a").first()
+        val node = thornode.fetchNode(Address.fromString(bond.nodeAddress, Network.Mainnet))
+
+        assertEquals(bond.nodeAddress, node?.address)
+        assertTrue(node!!.isBondProvider("thor1gldel9ltf7tlmfrtuual8f05z20ds00kwpmr7a"))
+    }
+
+    @Test
+    fun fetchNode_notANode() = runBlocking {
+        assertEquals(null, thornode.fetchNode(reserve))
+    }
+
     @Test
     fun fetchActions() = runBlocking {
         val (actions, nextPageToken) = midgard.fetchActions(reserve.toString(), limit = 5)

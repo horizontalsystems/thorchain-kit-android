@@ -31,6 +31,13 @@ interface ThornodeApi {
     @GET("{protocol}/lastblock/{protocol}")
     suspend fun lastBlock(@Path(value = "protocol", encoded = true) protocol: String): List<JsonObject>
 
+    // answers 200 with status "Unknown" for an address that is not a node
+    @GET("{protocol}/node/{address}")
+    suspend fun node(
+        @Path(value = "protocol", encoded = true) protocol: String,
+        @Path("address") address: String
+    ): NodeResponse
+
     @GET("cosmos/base/tendermint/v1beta1/node_info")
     suspend fun nodeInfo(): NodeInfoResponse
 
@@ -66,6 +73,25 @@ data class ConstantsResponse(
 ) {
     data class Int64Values(
         @SerializedName("NativeTransactionFee") val nativeTransactionFee: Long?
+    )
+}
+
+data class NodeResponse(
+    @SerializedName("node_address") val nodeAddress: String?,
+    val status: String?,
+    @SerializedName("node_operator_address") val nodeOperatorAddress: String?,
+    @SerializedName("total_bond") val totalBond: String?,
+    @SerializedName("bond_providers") val bondProviders: BondProviders?
+) {
+    data class BondProviders(
+        @SerializedName("node_operator_fee") val nodeOperatorFee: String?,
+        // null for a node without providers
+        val providers: List<Provider>?
+    )
+
+    data class Provider(
+        @SerializedName("bond_address") val bondAddress: String?,
+        val bond: String?
     )
 }
 

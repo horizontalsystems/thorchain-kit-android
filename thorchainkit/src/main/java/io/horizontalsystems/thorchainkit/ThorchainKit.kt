@@ -2,10 +2,14 @@ package io.horizontalsystems.thorchainkit
 
 import android.content.Context
 import io.horizontalsystems.thorchainkit.account.BalanceManager
+import io.horizontalsystems.thorchainkit.account.BondManager
 import io.horizontalsystems.thorchainkit.database.Storage
 import io.horizontalsystems.thorchainkit.database.ThorchainDatabaseManager
 import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.models.Asset
+import io.horizontalsystems.thorchainkit.models.Bond
+import io.horizontalsystems.thorchainkit.models.CoinTransfer
+import io.horizontalsystems.thorchainkit.models.NodeInfo
 import io.horizontalsystems.thorchainkit.models.Transaction
 import io.horizontalsystems.thorchainkit.network.ConnectionManager
 import io.horizontalsystems.thorchainkit.network.MidgardProvider
@@ -14,12 +18,15 @@ import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
 import io.horizontalsystems.thorchainkit.sync.SyncTimer
 import io.horizontalsystems.thorchainkit.sync.Syncer
 import io.horizontalsystems.thorchainkit.sync.TransactionSyncer
+import io.horizontalsystems.thorchainkit.transaction.BondMemo
 import io.horizontalsystems.thorchainkit.transaction.Signer
 import io.horizontalsystems.thorchainkit.transaction.TransactionSender
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -34,6 +41,7 @@ class ThorchainKit private constructor(
     private val syncer: Syncer,
     private val transactionSyncer: TransactionSyncer,
     private val balanceManager: BalanceManager,
+    private val bondManager: BondManager?,
     private val transactionSender: TransactionSender,
     private val thornodeApiProvider: ThornodeApiProvider,
     private val storage: Storage
@@ -71,6 +79,17 @@ class ThorchainKit private constructor(
 
     val balancesFlow: StateFlow<Map<String, BigInteger>>
         get() = balanceManager.balancesFlow
+
+    // RUNE bonded to nodes, per node. Not part of the bank balances above: it sits in
+    // the bond module until unbonded. Always empty on networks without node bonding.
+    val bonds: List<Bond>
+        get() = bondManager?.bonds ?: emptyList()
+
+    val bondsFlow: StateFlow<List<Bond>>
+        get() = bondManager?.bondsFlow ?: noBondsFlow
+
+    val totalBonded: BigInteger
+        get() = bondManager?.totalBonded ?: BigInteger.ZERO
 
     val syncState: SyncState
         get() = syncer.syncState
@@ -147,6 +166,18 @@ class ThorchainKit private constructor(
         require(to.prefix == network.addressPrefix) { "Address prefix mismatch: ${to.prefix}" }
 
         val txHash = transactionSender.send(to, amount, denom, memo, signer)
+
+        // Only the native asset: its Midgard notation is known, and the record must name
+        // the asset exactly as Midgard will, or consumers see two different transfers.
+        if (denom == network.nativeDenom) {
+            recordSent(
+                hash = txHash,
+                type = Transaction.TYPE_SEND,
+                memo = memo,
+                incoming = listOf(CoinTransfer(address.toString(), nativeAsset, amount)),
+                outgoing = listOf(CoinTransfer(to.toString(), nativeAsset, amount))
+            )
+        }
         refresh()
         return txHash
     }
@@ -162,6 +193,87 @@ class ThorchainKit private constructor(
         return txHash
     }
 
+    // null when the address is not a node
+    suspend fun fetchNode(nodeAddress: Address): NodeInfo? {
+        require(nodeAddress.prefix == network.addressPrefix) { "Address prefix mismatch: ${nodeAddress.prefix}" }
+
+        return thornodeApiProvider.fetchNode(nodeAddress)
+    }
+
+    // Adds `amount` of the native asset to the node's bond. Only the node's operator and
+    // the bond providers it whitelisted can bond — check NodeInfo.isBondProvider first,
+    // a bond from anyone else fails on-chain.
+    suspend fun bond(nodeAddress: Address, amount: BigInteger, signer: Signer): String {
+        require(network.supportsBonding) { "Bonding is not supported on $network" }
+        require(nodeAddress.prefix == network.addressPrefix) { "Address prefix mismatch: ${nodeAddress.prefix}" }
+
+        val txHash = transactionSender.bond(nodeAddress, amount, signer)
+
+        bondManager?.track(nodeAddress.toString())
+        recordSent(
+            hash = txHash,
+            type = Transaction.TYPE_BOND,
+            memo = BondMemo.bond(nodeAddress),
+            incoming = listOf(CoinTransfer(address.toString(), nativeAsset, amount)),
+            outgoing = emptyList()
+        )
+        refresh()
+        return txHash
+    }
+
+    // Returns `amount` of the wallet's bond on the node; 0 returns all of it. Fails
+    // on-chain while the node is active or ready — check NodeStatus.canUnbond first.
+    suspend fun unbond(nodeAddress: Address, amount: BigInteger, signer: Signer): String {
+        require(network.supportsBonding) { "Bonding is not supported on $network" }
+        require(nodeAddress.prefix == network.addressPrefix) { "Address prefix mismatch: ${nodeAddress.prefix}" }
+
+        val txHash = transactionSender.unbond(nodeAddress, amount, signer)
+
+        // What comes back is known only once the node has processed it. Until then the
+        // record carries what is expected: the requested amount, or for "everything"
+        // (amount 0) the bond last seen on the node — a 0 would read as nothing returned.
+        val expected = if (amount.signum() > 0) {
+            amount
+        } else {
+            bonds.firstOrNull { it.nodeAddress == nodeAddress.toString() }?.amount ?: BigInteger.ZERO
+        }
+        recordSent(
+            hash = txHash,
+            type = Transaction.TYPE_UNBOND,
+            memo = BondMemo.unbond(nodeAddress, amount),
+            incoming = emptyList(),
+            outgoing = if (expected.signum() > 0) {
+                listOf(CoinTransfer(nodeAddress.toString(), nativeAsset, expected))
+            } else {
+                emptyList()
+            }
+        )
+        refresh()
+        return txHash
+    }
+
+    private val nativeAsset: String
+        get() = network.assetResolver.assetFor(network.nativeDenom).toString()
+
+    // The transaction is already broadcast: failing to note it down must not be reported
+    // as a failure to send, which would invite sending it again.
+    private suspend fun recordSent(
+        hash: String,
+        type: String,
+        memo: String?,
+        incoming: List<CoinTransfer>,
+        outgoing: List<CoinTransfer>
+    ) {
+        try {
+            transactionSyncer.addSent(
+                Transaction.sent(hash, System.currentTimeMillis() / 1000, type, memo, incoming, outgoing)
+            )
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+        }
+    }
+
     fun statusInfo(): Map<String, Any> {
         val statusInfo = LinkedHashMap<String, Any>()
 
@@ -171,6 +283,7 @@ class ThorchainKit private constructor(
         statusInfo["Sync State"] = syncState
         statusInfo["Transactions Sync State"] = transactionsSyncState
         statusInfo["RUNE Balance"] = runeBalance
+        statusInfo["Bonded"] = totalBonded
 
         return statusInfo
     }
@@ -205,6 +318,8 @@ class ThorchainKit private constructor(
     }
 
     companion object {
+
+        private val noBondsFlow: StateFlow<List<Bond>> = MutableStateFlow(emptyList())
 
         fun getAddress(seed: ByteArray, network: Network): Address {
             val privateKey = Signer.privateKey(seed, network)
@@ -242,9 +357,14 @@ class ThorchainKit private constructor(
             val storage = Storage(mainDatabase)
 
             val balanceManager = BalanceManager(storage, network)
-            val transactionSyncer = TransactionSyncer(address.toString(), midgardProvider, storage)
+            val bondManager = if (network.supportsBonding) {
+                BondManager(address.toString(), network, midgardProvider, thornodeApiProvider, storage)
+            } else {
+                null
+            }
+            val transactionSyncer = TransactionSyncer(address.toString(), midgardProvider, storage, thornodeApiProvider)
             val syncTimer = SyncTimer(syncInterval, ConnectionManager(context))
-            val syncer = Syncer(address, syncTimer, thornodeApiProvider, balanceManager, transactionSyncer, storage)
+            val syncer = Syncer(address, syncTimer, thornodeApiProvider, balanceManager, bondManager, transactionSyncer, storage)
             val transactionSender = TransactionSender(address, network, thornodeApiProvider)
 
             return ThorchainKit(
@@ -253,6 +373,7 @@ class ThorchainKit private constructor(
                 syncer = syncer,
                 transactionSyncer = transactionSyncer,
                 balanceManager = balanceManager,
+                bondManager = bondManager,
                 transactionSender = transactionSender,
                 thornodeApiProvider = thornodeApiProvider,
                 storage = storage

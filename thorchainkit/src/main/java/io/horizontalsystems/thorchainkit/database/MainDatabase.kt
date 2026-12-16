@@ -8,6 +8,7 @@ import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import io.horizontalsystems.thorchainkit.models.Balance
+import io.horizontalsystems.thorchainkit.models.Bond
 import io.horizontalsystems.thorchainkit.models.LastBlockHeight
 import io.horizontalsystems.thorchainkit.models.Transaction
 import io.horizontalsystems.thorchainkit.models.TransactionSyncState
@@ -18,8 +19,9 @@ import io.horizontalsystems.thorchainkit.models.TransactionSyncState
         Balance::class,
         Transaction::class,
         TransactionSyncState::class,
+        Bond::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 @TypeConverters(RoomTypeConverters::class)
@@ -28,6 +30,7 @@ abstract class MainDatabase : RoomDatabase() {
     abstract fun lastBlockHeightDao(): LastBlockHeightDao
     abstract fun balanceDao(): BalanceDao
     abstract fun transactionDao(): TransactionDao
+    abstract fun bondDao(): BondDao
 
     companion object {
 
@@ -53,9 +56,15 @@ abstract class MainDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `Bond` (`nodeAddress` TEXT NOT NULL, `amount` TEXT NOT NULL, `status` TEXT NOT NULL, PRIMARY KEY(`nodeAddress`))")
+            }
+        }
+
         fun getInstance(context: Context, databaseName: String): MainDatabase {
             return Room.databaseBuilder(context, MainDatabase::class.java, databaseName)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 // last resort only: everything stored is a re-syncable cache (no keys)
                 .fallbackToDestructiveMigration()
                 .allowMainThreadQueries()
