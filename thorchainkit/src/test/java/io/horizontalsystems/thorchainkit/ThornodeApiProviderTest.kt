@@ -143,6 +143,7 @@ class ThornodeApiProviderTest {
         assertEquals(2000, node.operatorFeeBps)
         assertEquals(2, node.providers.size)
         assertEquals(BigInteger("59573523"), node.bondOf("thor1gldel9ltf7tlmfrtuual8f05z20ds00kwpmr7a"))
+        assertEquals(BigInteger("1368821229029"), node.currentAward)
     }
 
     @Test

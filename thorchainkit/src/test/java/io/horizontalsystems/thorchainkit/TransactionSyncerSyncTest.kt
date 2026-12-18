@@ -8,6 +8,7 @@ import io.horizontalsystems.thorchainkit.network.ActionCoin
 import io.horizontalsystems.thorchainkit.network.ActionTx
 import io.horizontalsystems.thorchainkit.network.ActionsResponse
 import io.horizontalsystems.thorchainkit.network.BondsResponse
+import io.horizontalsystems.thorchainkit.network.ChurnResponse
 import io.horizontalsystems.thorchainkit.network.MidgardAction
 import io.horizontalsystems.thorchainkit.network.MidgardApi
 import io.horizontalsystems.thorchainkit.network.MidgardProvider
@@ -62,6 +63,9 @@ private class FakeMidgardApi : MidgardApi {
 
     override suspend fun bonds(address: String): BondsResponse =
         throw NotImplementedError("bonds")
+
+    override suspend fun churns(): List<ChurnResponse?> =
+        throw NotImplementedError("churns")
 }
 
 private class FakeSyncerStorage : TransactionSyncerStorage {

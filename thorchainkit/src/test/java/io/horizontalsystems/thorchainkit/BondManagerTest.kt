@@ -6,6 +6,7 @@ import io.horizontalsystems.thorchainkit.models.Bond
 import io.horizontalsystems.thorchainkit.models.NodeStatus
 import io.horizontalsystems.thorchainkit.network.ActionsResponse
 import io.horizontalsystems.thorchainkit.network.BondsResponse
+import io.horizontalsystems.thorchainkit.network.ChurnResponse
 import io.horizontalsystems.thorchainkit.network.InvalidProviderResponse
 import io.horizontalsystems.thorchainkit.network.MidgardApi
 import io.horizontalsystems.thorchainkit.network.MidgardProvider
@@ -31,6 +32,8 @@ private class BondsFakeApi(var answer: () -> BondsResponse) : MidgardApi {
         throw NotImplementedError("actions")
 
     override suspend fun bonds(address: String): BondsResponse = answer()
+
+    override suspend fun churns(): List<ChurnResponse?> = throw NotImplementedError("churns")
 }
 
 // answers per node address; a missing entry is a node the provider cannot be asked about

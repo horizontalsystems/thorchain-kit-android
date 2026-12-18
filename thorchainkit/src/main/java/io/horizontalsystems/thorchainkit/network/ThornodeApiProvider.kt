@@ -232,6 +232,8 @@ class ThornodeApiProvider internal constructor(
                     ?: throw InvalidProviderResponse("node: missing node_operator_address"),
                 totalBond = parseAmount(node.totalBond, "node"),
                 operatorFeeBps = operatorFee,
+                // left out by a node that has earned nothing
+                currentAward = node.currentAward?.let { parseAmount(it, "node") } ?: BigInteger.ZERO,
                 providers = bondProviders.providers.orEmpty().map {
                     BondProvider(
                         address = it.bondAddress?.takeIf { address -> address.isNotEmpty() }

@@ -8,6 +8,7 @@ import io.horizontalsystems.thorchainkit.database.ThorchainDatabaseManager
 import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.models.Asset
 import io.horizontalsystems.thorchainkit.models.Bond
+import io.horizontalsystems.thorchainkit.models.Churn
 import io.horizontalsystems.thorchainkit.models.CoinTransfer
 import io.horizontalsystems.thorchainkit.models.NodeInfo
 import io.horizontalsystems.thorchainkit.models.Transaction
@@ -44,6 +45,7 @@ class ThorchainKit private constructor(
     private val bondManager: BondManager?,
     private val transactionSender: TransactionSender,
     private val thornodeApiProvider: ThornodeApiProvider,
+    private val midgardProvider: MidgardProvider,
     private val storage: Storage
 ) {
 
@@ -198,6 +200,14 @@ class ThorchainKit private constructor(
         require(nodeAddress.prefix == network.addressPrefix) { "Address prefix mismatch: ${nodeAddress.prefix}" }
 
         return thornodeApiProvider.fetchNode(nodeAddress)
+    }
+
+    // The latest churn: node rewards were last paid then, and what a node shows as its current
+    // award has built up since. Null when Midgard knows of none.
+    suspend fun fetchLastChurn(): Churn? {
+        require(network.supportsBonding) { "Bonding is not supported on $network" }
+
+        return midgardProvider.fetchLastChurn()
     }
 
     // Adds `amount` of the native asset to the node's bond. Only the node's operator and
@@ -376,6 +386,7 @@ class ThorchainKit private constructor(
                 bondManager = bondManager,
                 transactionSender = transactionSender,
                 thornodeApiProvider = thornodeApiProvider,
+                midgardProvider = midgardProvider,
                 storage = storage
             )
         }

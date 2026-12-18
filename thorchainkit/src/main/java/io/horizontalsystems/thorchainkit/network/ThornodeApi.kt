@@ -81,7 +81,8 @@ data class NodeResponse(
     val status: String?,
     @SerializedName("node_operator_address") val nodeOperatorAddress: String?,
     @SerializedName("total_bond") val totalBond: String?,
-    @SerializedName("bond_providers") val bondProviders: BondProviders?
+    @SerializedName("bond_providers") val bondProviders: BondProviders?,
+    @SerializedName("current_award") val currentAward: String? = null
 ) {
     data class BondProviders(
         @SerializedName("node_operator_fee") val nodeOperatorFee: String?,

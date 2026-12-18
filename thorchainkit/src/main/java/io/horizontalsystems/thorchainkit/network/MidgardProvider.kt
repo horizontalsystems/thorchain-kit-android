@@ -1,6 +1,7 @@
 package io.horizontalsystems.thorchainkit.network
 
 import io.horizontalsystems.thorchainkit.models.Bond
+import io.horizontalsystems.thorchainkit.models.Churn
 import kotlinx.coroutines.CancellationException
 import retrofit2.HttpException
 import retrofit2.Retrofit
@@ -27,6 +28,19 @@ class MidgardProvider internal constructor(
                 ?: throw InvalidProviderResponse("actions: missing 'actions' field")
 
             Pair(actions, response.meta?.nextPageToken?.takeIf { it.isNotEmpty() })
+        }
+
+    // null when Midgard knows of no churn
+    suspend fun fetchLastChurn(): Churn? =
+        withFailover { api ->
+            val latest = api.churns().firstOrNull() ?: return@withFailover null
+
+            val height = latest.height?.toLongOrNull()?.takeIf { it > 0 }
+                ?: throw InvalidProviderResponse("churns: invalid height: ${latest.height}")
+            val nanoseconds = latest.date?.toLongOrNull()?.takeIf { it > 0 }
+                ?: throw InvalidProviderResponse("churns: invalid date: ${latest.date}")
+
+            Churn(height = height, timestamp = nanoseconds / NANOSECONDS_IN_SECOND)
         }
 
     // the address's bond on every node it bonded to; empty when it has none
@@ -85,6 +99,7 @@ class MidgardProvider internal constructor(
     }
 
     companion object {
+        private const val NANOSECONDS_IN_SECOND = 1_000_000_000L
 
         fun create(baseUrls: List<URL>) = MidgardProvider(
             baseUrls.map {

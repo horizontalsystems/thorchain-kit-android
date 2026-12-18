@@ -32,8 +32,29 @@ data class NodeInfo(
     val totalBond: BigInteger,
     // share of the providers' rewards kept by the operator, in basis points
     val operatorFeeBps: Int,
-    val providers: List<BondProvider>
+    val providers: List<BondProvider>,
+    // what the node has earned since the last churn; shared out among its providers at the next
+    // one. Zero for a node that is not active
+    val currentAward: BigInteger = BigInteger.ZERO
 ) {
+
+    /**
+     * The part of [currentAward] that [address] is due at the next churn, as thornode shares it
+     * out: the operator's fee comes off the whole award first, the rest is split by bond.
+     *
+     * An estimate until the churn happens: the award keeps growing, and slash points or a change
+     * of anyone's bond move the shares.
+     */
+    fun pendingRewardOf(address: String): BigInteger {
+        val bonded = providers.fold(BigInteger.ZERO) { total, provider -> total + provider.bond }
+        if (bonded.signum() == 0) return BigInteger.ZERO
+
+        val fee = currentAward * BigInteger.valueOf(operatorFeeBps.toLong()) / MAX_BASIS_POINTS
+        val share = (currentAward - fee) * bondOf(address) / bonded
+
+        // the fee is the operator's too, though it is paid to the wallet and not into the bond
+        return if (address == operatorAddress) share + fee else share
+    }
 
     // only the operator and the providers it whitelisted may bond to the node;
     // a BOND from anyone else fails on-chain
@@ -44,4 +65,15 @@ data class NodeInfo(
     fun bondOf(address: String): BigInteger {
         return providers.firstOrNull { it.address == address }?.bond ?: BigInteger.ZERO
     }
+
+    private companion object {
+        val MAX_BASIS_POINTS: BigInteger = BigInteger.valueOf(10_000)
+    }
 }
+
+/** A change of the active node set; node rewards are paid out at each one. */
+data class Churn(
+    val height: Long,
+    // seconds since the epoch
+    val timestamp: Long
+)

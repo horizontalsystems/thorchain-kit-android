@@ -18,7 +18,17 @@ interface MidgardApi {
 
     @GET("v2/bonds/{address}")
     suspend fun bonds(@Path("address") address: String): BondsResponse
+
+    // every churn so far, the latest first
+    @GET("v2/churns")
+    suspend fun churns(): List<ChurnResponse?>
 }
+
+data class ChurnResponse(
+    // nanoseconds since the epoch
+    val date: String?,
+    val height: String?
+)
 
 // Nullable DTO fields on purpose: Gson bypasses Kotlin null-safety, so malformed
 // responses would otherwise smuggle nulls into non-null types. Validation happens
