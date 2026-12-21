@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.math.BigInteger
+import java.util.concurrent.ConcurrentHashMap
 
 // Bonded RUNE sits in the bond module, not in the wallet's bank balance, so it is
 // tracked separately from BalanceManager, per node.
@@ -34,6 +35,11 @@ class BondManager(
     // sync() and track() both read, change and write the list
     private val mutex = Mutex()
 
+    // Nodes a bond was just sent to, until a sync has taken them into the list. track() is
+    // called right after a broadcast and must not wait: sync() holds the mutex across its
+    // network calls, and a caller left waiting there would see a sent bond as one still going out.
+    private val tracked = ConcurrentHashMap.newKeySet<String>()
+
     private val _bondsFlow = MutableStateFlow(storage.getBonds())
     val bondsFlow: StateFlow<List<Bond>> = _bondsFlow
 
@@ -46,7 +52,11 @@ class BondManager(
     // A failure of either source keeps what is known: showing a stale amount is better
     // than dropping it to zero, and an outage must not fail the balance sync this runs in.
     suspend fun sync() = mutex.withLock {
-        val stored = bonds
+        val pending = tracked.toSet()
+        // a tracked node counts as known with nothing bonded yet, as track() would have stored it
+        val stored = bonds + pending
+            .filter { nodeAddress -> bonds.none { it.nodeAddress == nodeAddress } }
+            .map { Bond(it, BigInteger.ZERO, NodeStatus.Unknown.name) }
 
         // null: Midgard is unreachable, so it neither confirms nor rules out any node
         val listed = try {
@@ -69,20 +79,36 @@ class BondManager(
             )
         }
 
-        if (updated != stored) {
+        if (updated != bonds) {
             storage.saveBonds(updated)
             _bondsFlow.update { updated }
         }
+        // kept or dropped, each has had its sync; one tracked meanwhile waits for the next
+        tracked.removeAll(pending)
     }
 
     // Makes a node known before Midgard lists it — called when a bond to it was sent, so
     // the next syncs read the new amount from the node instead of waiting for the indexer.
-    suspend fun track(nodeAddress: String) = mutex.withLock {
-        if (bonds.any { it.nodeAddress == nodeAddress }) return@withLock
+    //
+    // Never waits and never fails the caller: the bond is already on its way, and this is
+    // bookkeeping. With a sync running the node is taken up by the next one; otherwise it is
+    // stored at once, so it also survives the app being closed before that sync.
+    fun track(nodeAddress: String) {
+        if (bonds.any { it.nodeAddress == nodeAddress }) return
 
-        val updated = bonds + Bond(nodeAddress, BigInteger.ZERO, NodeStatus.Unknown.name)
-        storage.saveBonds(updated)
-        _bondsFlow.update { updated }
+        tracked.add(nodeAddress)
+        if (!mutex.tryLock()) return
+        try {
+            if (bonds.none { it.nodeAddress == nodeAddress }) {
+                val updated = bonds + Bond(nodeAddress, BigInteger.ZERO, NodeStatus.Unknown.name)
+                storage.saveBonds(updated)
+                _bondsFlow.update { updated }
+            }
+        } catch (error: Throwable) {
+            // the next sync still knows the node from `tracked`
+        } finally {
+            mutex.unlock()
+        }
     }
 
     // the bond on one node as of now, or null when the node no longer concerns this address

@@ -14,6 +14,9 @@ import io.horizontalsystems.thorchainkit.network.Network
 import io.horizontalsystems.thorchainkit.network.NodeResponse
 import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -149,6 +152,70 @@ class BondManagerTest {
 
         manager.sync()
 
+        assertEquals(listOf(Bond(NODE_A, BigInteger("100000000"), "Whitelisted")), manager.bonds)
+        assertEquals(manager.bonds, storage.stored)
+    }
+
+    // The bond is already broadcast when track() runs. A sync holds the list while it waits
+    // on the network; a caller made to wait there would show the sent bond as still going out.
+    @Test
+    fun track_doesNotWaitForARunningSync() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val slowMidgard = object : MidgardApi {
+            override suspend fun actions(address: String, limit: Int, nextPageToken: String?, txId: String?): ActionsResponse =
+                throw NotImplementedError("actions")
+
+            override suspend fun bonds(address: String): BondsResponse {
+                entered.complete(Unit)
+                release.await()
+                return midgard()
+            }
+
+            override suspend fun churns(): List<ChurnResponse?> = throw NotImplementedError("churns")
+        }
+        val storage = FakeBondStorage()
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Whitelisted", "100000000")))
+        val manager = manager(slowMidgard, thornode, storage)
+
+        val running = launch(Dispatchers.Default) { manager.sync() }
+        entered.await()
+
+        // returns at once, and leaves the list to the sync that holds it
+        manager.track(NODE_A)
+        assertTrue(manager.bonds.isEmpty())
+
+        release.complete(Unit)
+        running.join()
+        // that sync had already chosen its nodes; the next one takes the tracked node up
+        assertTrue(manager.bonds.isEmpty())
+
+        manager.sync()
+        assertEquals(listOf(Bond(NODE_A, BigInteger("100000000"), "Whitelisted")), manager.bonds)
+        assertEquals(manager.bonds, storage.stored)
+    }
+
+    // bookkeeping after a broadcast must not turn a sent bond into a reported failure
+    @Test
+    fun track_survivesAStorageFailure_andTheNextSyncTakesTheNodeUp() = runBlocking {
+        val storage = object : BondStorage {
+            var stored: List<Bond> = emptyList()
+            var failing = true
+
+            override fun getBonds(): List<Bond> = stored
+            override fun saveBonds(bonds: List<Bond>) {
+                if (failing) throw IOException("disk full")
+                stored = bonds
+            }
+        }
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Whitelisted", "100000000")))
+        val manager = manager(BondsFakeApi { midgard() }, thornode, storage)
+
+        manager.track(NODE_A)
+        assertTrue(manager.bonds.isEmpty())
+
+        storage.failing = false
+        manager.sync()
         assertEquals(listOf(Bond(NODE_A, BigInteger("100000000"), "Whitelisted")), manager.bonds)
         assertEquals(manager.bonds, storage.stored)
     }
