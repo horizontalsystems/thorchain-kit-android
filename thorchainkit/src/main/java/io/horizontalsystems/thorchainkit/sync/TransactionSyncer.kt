@@ -125,11 +125,15 @@ class TransactionSyncer(
     // Records a transaction the kit has just broadcast, so it shows in the history at
     // once instead of when Midgard — an indexer that can run minutes behind — gets to
     // it. Midgard's own record replaces this one (same hash) as soon as it exists.
-    suspend fun addSent(transaction: Transaction) {
+    //
+    // Does not suspend: the caller has just broadcast and is about to return the hash.
+    // Subscribers are told without waiting for them. One so far behind that its buffer is
+    // full misses this notification and gets the stored record with the next sync's.
+    fun addSent(transaction: Transaction) {
         require(transaction.isSentLocally) { "Not a locally sent transaction: ${transaction.hash}" }
 
         storage.saveTransactions(listOf(transaction))
-        _transactionsFlow.emit(listOf(transaction))
+        _transactionsFlow.tryEmit(listOf(transaction))
     }
 
     suspend fun sync() {

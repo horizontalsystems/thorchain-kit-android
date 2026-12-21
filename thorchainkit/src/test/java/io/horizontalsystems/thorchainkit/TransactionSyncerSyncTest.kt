@@ -16,7 +16,13 @@ import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
 import io.horizontalsystems.thorchainkit.network.TxByHashResponse
 import io.horizontalsystems.thorchainkit.network.TxResponse
 import io.horizontalsystems.thorchainkit.sync.TransactionSyncer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.onSubscription
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -267,6 +273,29 @@ class TransactionSyncerSyncTest {
 
     private fun syncer(api: FakeMidgardApi, storage: FakeSyncerStorage, thornode: FakeThornodeApi) =
         TransactionSyncer(WALLET, MidgardProvider(listOf(api)), storage, ThornodeApiProvider(listOf(thornode))) { now }
+
+    // The sender has just broadcast and waits on this before it returns the hash. A history
+    // subscriber that has stopped reading must not keep a payment that is out looking unsent.
+    @Test
+    fun addSent_doesNotWaitForASubscriberThatStoppedReading() = runBlocking {
+        val storage = FakeSyncerStorage()
+        val syncer = syncer(FakeMidgardApi(), storage, TxFakeApi(null))
+        val subscribed = CompletableDeferred<Unit>()
+        val stalled = launch(Dispatchers.Default) {
+            syncer.transactionsFlow.onSubscription { subscribed.complete(Unit) }.collect { awaitCancellation() }
+        }
+        subscribed.await()
+
+        // more than the flow buffers for a subscriber: one being read and ten waiting
+        val sent = (1..15).map { sentBond(hash = "5E%02d".format(it)) }
+        withTimeout(5_000) {
+            sent.forEach { syncer.addSent(it) }
+        }
+
+        // every one is stored, whether or not its notification got through
+        assertEquals(sent.map { it.hash }.toSet(), storage.getPendingTransactions().map { it.hash }.toSet())
+        stalled.cancel()
+    }
 
     @Test
     fun addSent_isStoredAsPendingAtOnce() = runBlocking {
