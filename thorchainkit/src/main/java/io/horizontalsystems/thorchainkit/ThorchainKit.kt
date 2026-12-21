@@ -22,6 +22,7 @@ import io.horizontalsystems.thorchainkit.sync.TransactionSyncer
 import io.horizontalsystems.thorchainkit.transaction.BondMemo
 import io.horizontalsystems.thorchainkit.transaction.Signer
 import io.horizontalsystems.thorchainkit.transaction.TransactionSender
+import io.horizontalsystems.thorchainkit.transaction.sendAndRecord
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -167,21 +168,19 @@ class ThorchainKit private constructor(
     ): String {
         require(to.prefix == network.addressPrefix) { "Address prefix mismatch: ${to.prefix}" }
 
-        val txHash = transactionSender.send(to, amount, denom, memo, signer)
-
-        // Only the native asset: its Midgard notation is known, and the record must name
-        // the asset exactly as Midgard will, or consumers see two different transfers.
-        if (denom == network.nativeDenom) {
-            recordSent(
-                hash = txHash,
-                type = Transaction.TYPE_SEND,
-                memo = memo,
-                incoming = listOf(CoinTransfer(address.toString(), nativeAsset, amount)),
-                outgoing = listOf(CoinTransfer(to.toString(), nativeAsset, amount))
-            )
+        return sent({ transactionSender.send(to, amount, denom, memo, signer) }) { txHash ->
+            // Only the native asset: its Midgard notation is known, and the record must name
+            // the asset exactly as Midgard will, or consumers see two different transfers.
+            if (denom == network.nativeDenom) {
+                recordSent(
+                    hash = txHash,
+                    type = Transaction.TYPE_SEND,
+                    memo = memo,
+                    incoming = listOf(CoinTransfer(address.toString(), nativeAsset, amount)),
+                    outgoing = listOf(CoinTransfer(to.toString(), nativeAsset, amount))
+                )
+            }
         }
-        refresh()
-        return txHash
     }
 
     suspend fun deposit(
@@ -217,18 +216,16 @@ class ThorchainKit private constructor(
         require(network.supportsBonding) { "Bonding is not supported on $network" }
         require(nodeAddress.prefix == network.addressPrefix) { "Address prefix mismatch: ${nodeAddress.prefix}" }
 
-        val txHash = transactionSender.bond(nodeAddress, amount, signer)
-
-        bondManager?.track(nodeAddress.toString())
-        recordSent(
-            hash = txHash,
-            type = Transaction.TYPE_BOND,
-            memo = BondMemo.bond(nodeAddress),
-            incoming = listOf(CoinTransfer(address.toString(), nativeAsset, amount)),
-            outgoing = emptyList()
-        )
-        refresh()
-        return txHash
+        return sent({ transactionSender.bond(nodeAddress, amount, signer) }) { txHash ->
+            bondManager?.track(nodeAddress.toString())
+            recordSent(
+                hash = txHash,
+                type = Transaction.TYPE_BOND,
+                memo = BondMemo.bond(nodeAddress),
+                incoming = listOf(CoinTransfer(address.toString(), nativeAsset, amount)),
+                outgoing = emptyList()
+            )
+        }
     }
 
     // Returns `amount` of the wallet's bond on the node; 0 returns all of it. Fails
@@ -237,33 +234,41 @@ class ThorchainKit private constructor(
         require(network.supportsBonding) { "Bonding is not supported on $network" }
         require(nodeAddress.prefix == network.addressPrefix) { "Address prefix mismatch: ${nodeAddress.prefix}" }
 
-        val txHash = transactionSender.unbond(nodeAddress, amount, signer)
-
-        // What comes back is known only once the node has processed it. Until then the
-        // record carries what is expected: the requested amount, or for "everything"
-        // (amount 0) the bond last seen on the node — a 0 would read as nothing returned.
-        val expected = if (amount.signum() > 0) {
-            amount
-        } else {
-            bonds.firstOrNull { it.nodeAddress == nodeAddress.toString() }?.amount ?: BigInteger.ZERO
-        }
-        recordSent(
-            hash = txHash,
-            type = Transaction.TYPE_UNBOND,
-            memo = BondMemo.unbond(nodeAddress, amount),
-            incoming = emptyList(),
-            outgoing = if (expected.signum() > 0) {
-                listOf(CoinTransfer(nodeAddress.toString(), nativeAsset, expected))
+        return sent({ transactionSender.unbond(nodeAddress, amount, signer) }) { txHash ->
+            // What comes back is known only once the node has processed it. Until then the
+            // record carries what is expected: the requested amount, or for "everything"
+            // (amount 0) the bond last seen on the node — a 0 would read as nothing returned.
+            val expected = if (amount.signum() > 0) {
+                amount
             } else {
-                emptyList()
+                bonds.firstOrNull { it.nodeAddress == nodeAddress.toString() }?.amount ?: BigInteger.ZERO
             }
-        )
-        refresh()
-        return txHash
+            recordSent(
+                hash = txHash,
+                type = Transaction.TYPE_UNBOND,
+                memo = BondMemo.unbond(nodeAddress, amount),
+                incoming = emptyList(),
+                outgoing = if (expected.signum() > 0) {
+                    listOf(CoinTransfer(nodeAddress.toString(), nativeAsset, expected))
+                } else {
+                    emptyList()
+                }
+            )
+        }
     }
 
     private val nativeAsset: String
         get() = network.assetResolver.assetFor(network.nativeDenom).toString()
+
+    // A broadcast with its bookkeeping. The transaction is noted down, and the balances and
+    // history read again, whether it was accepted or its outcome is unknown: see sendAndRecord.
+    private suspend fun sent(send: suspend () -> String, record: suspend (hash: String) -> Unit): String {
+        try {
+            return sendAndRecord(send, record)
+        } finally {
+            refresh()
+        }
+    }
 
     // The transaction is already broadcast: failing to note it down must not be reported
     // as a failure to send, which would invite sending it again.

@@ -71,6 +71,11 @@ record replaces the pending one (same hash) when the indexer reaches it. A trans
 that was included but failed to execute is never reported by Midgard; the kit asks the
 node for its outcome and marks it failed.
 
+A broadcast whose answer was lost throws `SendError.PossiblyAccepted`. The transaction is
+recorded as pending in that case too, since it may be on its way, and settles the same way.
+Treat the error as "unknown", not as a failure: do not build a new transaction for the same
+payment until the record has settled.
+
 ## Modules
 
 - `thorchainkit` — the library
