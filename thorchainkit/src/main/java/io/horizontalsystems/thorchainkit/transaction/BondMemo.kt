@@ -13,7 +13,11 @@ object BondMemo {
         val type: Type,
         val nodeAddress: String,
         // UNBOND only: requested amount in base units, 0 meaning everything
-        val amount: BigInteger?
+        val amount: BigInteger?,
+        // The bond provider the memo names, when it names one. A node operator names a
+        // provider to whitelist it (BOND) or to return that provider's bond to it (UNBOND);
+        // without one the sender acts on its own bond.
+        val providerAddress: String? = null
     )
 
     private const val BOND = "BOND"
@@ -34,9 +38,13 @@ object BondMemo {
 
         // thornode matches the memo function case-insensitively
         return when (parts[0].uppercase()) {
-            BOND -> Parsed(Type.Bond, nodeAddress, null)
-            UNBOND -> Parsed(Type.Unbond, nodeAddress, parts.getOrNull(2)?.toBigIntegerOrNull())
+            BOND -> Parsed(Type.Bond, nodeAddress, null, provider(parts, 2))
+            UNBOND -> Parsed(Type.Unbond, nodeAddress, parts.getOrNull(2)?.toBigIntegerOrNull(), provider(parts, 3))
             else -> null
         }
     }
+
+    // lower case, as the chain writes an address: thornode reads the field in either case
+    private fun provider(parts: List<String>, index: Int): String? =
+        parts.getOrNull(index)?.takeIf { it.isNotEmpty() }?.lowercase()
 }

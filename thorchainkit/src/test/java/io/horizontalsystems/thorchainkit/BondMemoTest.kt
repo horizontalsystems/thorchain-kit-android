@@ -75,4 +75,28 @@ class BondMemoTest {
         assertNull(BondMemo.parse("=:ETH.ETH:0x1c7b17362df9a7cc4f4a733792d81ee5b3b40331"))
         assertNull(BondMemo.parse("LEAVE:$nodeString"))
     }
+
+    // memos of mainnet transactions B0717583FA… and 2495C12CEC…, sent by a node operator
+    @Test
+    fun parse_readsTheProviderAnOperatorNames() {
+        val provider = "thor12mpnw4stg9fw8yngs3rpzzc6zdprepev3e0346"
+
+        val unbond = BondMemo.parse("UNBOND:$nodeString:0:$provider")!!
+        assertEquals(BondMemo.Type.Unbond, unbond.type)
+        assertEquals(BigInteger.ZERO, unbond.amount)
+        assertEquals(provider, unbond.providerAddress)
+
+        val bond = BondMemo.parse("BOND:$nodeString:$provider:500")!!
+        assertEquals(provider, bond.providerAddress)
+
+        assertEquals(provider, BondMemo.parse("unbond:$nodeString:1:${provider.uppercase()}")!!.providerAddress)
+    }
+
+    @Test
+    fun parse_withoutAProvider_namesNone() {
+        assertNull(BondMemo.parse("BOND:$nodeString")!!.providerAddress)
+        assertNull(BondMemo.parse("BOND:$nodeString::500")!!.providerAddress)
+        assertNull(BondMemo.parse("UNBOND:$nodeString:10")!!.providerAddress)
+        assertNull(BondMemo.parse("UNBOND:$nodeString:10:")!!.providerAddress)
+    }
 }
