@@ -95,6 +95,10 @@ class BondManager(
             storage.saveBonds(updated)
             _bondsFlow.update { updated }
         }
+        // Only now, with the list that Midgard's answer led to already out. Set when the answer
+        // came, "known" would stand beside the empty list from before it for as long as the
+        // nodes take to read, and say "nothing bonded" of a wallet that has bonds.
+        if (listed != null) _bondsKnownFlow.update { true }
         // kept or dropped, each has had its sync; one tracked meanwhile waits for the next
         tracked.removeAll(pending)
     }
@@ -110,10 +114,7 @@ class BondManager(
         if (!discoveryRequested.getAndSet(false) && time < nextDiscoveryAt) return null
 
         return try {
-            midgardProvider.fetchBonds(address).also {
-                nextDiscoveryAt = time + DISCOVERY_INTERVAL
-                _bondsKnownFlow.update { true }
-            }
+            midgardProvider.fetchBonds(address).also { nextDiscoveryAt = time + DISCOVERY_INTERVAL }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {

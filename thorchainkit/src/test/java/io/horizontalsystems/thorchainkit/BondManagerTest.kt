@@ -46,7 +46,7 @@ private class BondsFakeApi(var answer: () -> BondsResponse) : MidgardApi {
 }
 
 // answers per node address; a missing entry is a node the provider cannot be asked about
-private class NodesFakeApi(val nodes: MutableMap<String, NodeResponse> = mutableMapOf()) : FakeThornodeApi() {
+private open class NodesFakeApi(val nodes: MutableMap<String, NodeResponse> = mutableMapOf()) : FakeThornodeApi() {
     override suspend fun node(protocol: String, address: String): NodeResponse =
         nodes[address] ?: throw IOException("thornode down")
 }
@@ -346,6 +346,28 @@ class BondManagerTest {
         manager.sync()
         assertTrue(manager.bonds.isEmpty())
         assertTrue(manager.bondsKnownFlow.value)
+    }
+
+    // Midgard has answered, the nodes are still being read, and the list is still the empty
+    // one from before: "known" at that moment would show a wallet with bonds as having none.
+    @Test
+    fun bondsKnown_turnsTrueOnlyTogetherWithTheListTheAnswerLedTo() = runBlocking {
+        lateinit var manager: BondManager
+        val knownWhileReadingNodes = mutableListOf<Boolean>()
+        val thornode = object : NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Active", "10"))) {
+            override suspend fun node(protocol: String, address: String): NodeResponse {
+                knownWhileReadingNodes += manager.bondsKnownFlow.value
+                return super.node(protocol, address)
+            }
+        }
+        val midgard = BondsFakeApi { midgard(BondsResponse.BondNode(NODE_A, "10", "Active")) }
+        manager = manager(midgard, thornode, FakeBondStorage())
+
+        manager.sync()
+
+        assertEquals(listOf(false), knownWhileReadingNodes)
+        assertTrue(manager.bondsKnownFlow.value)
+        assertEquals(listOf(Bond(NODE_A, BigInteger.TEN, "Active")), manager.bonds)
     }
 
     @Test
