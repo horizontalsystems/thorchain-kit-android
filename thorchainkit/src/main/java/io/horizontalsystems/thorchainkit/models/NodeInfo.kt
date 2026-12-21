@@ -47,7 +47,9 @@ data class NodeInfo(
      */
     fun pendingRewardOf(address: String): BigInteger {
         val bonded = providers.fold(BigInteger.ZERO) { total, provider -> total + provider.bond }
-        if (bonded.signum() == 0) return BigInteger.ZERO
+        // No bond recorded per provider: a node bonded before provider lists existed, whose
+        // bond is its operator's alone. thornode gives such a node's whole award to the operator.
+        if (bonded.signum() == 0) return if (address == operatorAddress) currentAward else BigInteger.ZERO
 
         val fee = currentAward * BigInteger.valueOf(operatorFeeBps.toLong()) / MAX_BASIS_POINTS
         val share = (currentAward - fee) * bondOf(address) / bonded

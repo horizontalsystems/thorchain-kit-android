@@ -62,6 +62,29 @@ class BondRewardTest {
         assertEquals(BigInteger("370"), node.pendingRewardOf(operator))
     }
 
+    // A node bonded before provider lists existed has none, and its bond is the operator's
+    // alone. thornode pays such a node's whole award to the operator, fee and all.
+    @Test
+    fun pendingReward_ofANodeWithNoProviderList_isTheOperators() {
+        val legacy = NodeInfo(
+            address = "thor1node",
+            status = NodeStatus.Active,
+            operatorAddress = operator,
+            totalBond = BigInteger("30000000000000"),
+            operatorFeeBps = 2000,
+            providers = emptyList(),
+            currentAward = BigInteger("1000"),
+        )
+
+        assertEquals(BigInteger("1000"), legacy.pendingRewardOf(operator))
+        assertEquals(BigInteger.ZERO, legacy.pendingRewardOf(provider))
+
+        // the same when the list is there but holds no bond
+        val unbonded = node(award = "1000", providers = listOf(bond(operator, "0"), bond(provider, "0")))
+        assertEquals(BigInteger("1000"), unbonded.pendingRewardOf(operator))
+        assertEquals(BigInteger.ZERO, unbonded.pendingRewardOf(provider))
+    }
+
     @Test
     fun pendingReward_isZero_withoutABondOrAnAward() {
         val providers = listOf(bond(operator, "300"), bond(provider, "0"))
