@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -34,7 +35,12 @@ private class BondsFakeApi(var answer: () -> BondsResponse) : MidgardApi {
     override suspend fun actions(address: String, limit: Int, nextPageToken: String?, txId: String?): ActionsResponse =
         throw NotImplementedError("actions")
 
-    override suspend fun bonds(address: String): BondsResponse = answer()
+    var calls = 0
+
+    override suspend fun bonds(address: String): BondsResponse {
+        calls++
+        return answer()
+    }
 
     override suspend fun churns(): List<ChurnResponse?> = throw NotImplementedError("churns")
 }
@@ -82,13 +88,15 @@ private fun notANode(address: String) = NodeResponse(
 
 class BondManagerTest {
 
+    private var time = 1_000_000L
+
     private fun manager(midgard: MidgardApi, thornode: NodesFakeApi, storage: BondStorage) = BondManager(
         WALLET,
         Network.Mainnet,
         MidgardProvider(listOf(midgard)),
         ThornodeApiProvider(listOf(thornode)),
         storage
-    )
+    ) { time }
 
     private val midgardDown = BondsFakeApi { throw IOException("midgard down") }
 
@@ -127,8 +135,7 @@ class BondManagerTest {
         assertEquals(manager.bonds, manager.bondsFlow.value)
     }
 
-    // Midgard is an indexer and can run minutes behind: right after a bond it still
-    // reports the old amount, and the node already has the new one
+    // Midgard names the node; the amount and the status are the node's own, read after it
     @Test
     fun sync_amountAndStatusComeFromTheNode() = runBlocking {
         val midgard = BondsFakeApi { midgard(BondsResponse.BondNode(NODE_A, "0", "Whitelisted")) }
@@ -140,9 +147,9 @@ class BondManagerTest {
         assertEquals(listOf(Bond(NODE_A, BigInteger("100000000"), "Standby")), manager.bonds)
     }
 
-    // a node the indexer has not listed yet, bonded to moments ago
+    // a node bonded to moments ago, which the last reading of Midgard did not name
     @Test
-    fun track_keepsANodeTheIndexerDoesNotListYet() = runBlocking {
+    fun track_keepsANodeMidgardHasNotNamed() = runBlocking {
         val storage = FakeBondStorage()
         val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Whitelisted", "100000000")))
         val manager = manager(BondsFakeApi { midgard() }, thornode, storage)
@@ -230,8 +237,8 @@ class BondManagerTest {
         assertEquals(stored, manager.bonds)
     }
 
-    // the bond never went through, or the operator removed the provider: neither the
-    // indexer nor the node connects the address to it
+    // the bond never went through, or the operator removed the provider: neither
+    // Midgard nor the node connects the address to it
     @Test
     fun sync_dropsANodeNeitherSourceConnectsToTheAddress() = runBlocking {
         val storage = FakeBondStorage(listOf(Bond(NODE_A, BigInteger.ZERO, "Unknown")))
@@ -255,20 +262,102 @@ class BondManagerTest {
         assertTrue(manager.bonds.isEmpty())
     }
 
-    // an operator that bonded before provider lists existed is not on its node's list;
-    // the indexer's amount is the only one there is
+    // Midgard reads the same list from its own thornode a moment earlier. Where the two
+    // differ the node's answer is the newer one, and no bond is shown on Midgard's word alone.
     @Test
-    fun sync_keepsTheIndexersAmountWhenTheNodeDoesNotListTheAddress() = runBlocking {
+    fun sync_theNodesOwnListDecides_whateverMidgardSaid() = runBlocking {
         val midgard = BondsFakeApi { midgard(BondsResponse.BondNode(NODE_A, "200000000", "Whitelisted")) }
         val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Standby", walletBond = null)))
         val manager = manager(midgard, thornode, FakeBondStorage())
 
         manager.sync()
 
-        assertEquals(listOf(Bond(NODE_A, BigInteger("200000000"), "Standby")), manager.bonds)
+        assertTrue(manager.bonds.isEmpty())
     }
 
-    // an indexer outage must neither fail the caller's sync nor freeze the amounts
+    // Each call makes Midgard read the whole node list from its thornode. The amounts do not
+    // need it: they come from the nodes, on every sync.
+    @Test
+    fun sync_asksMidgardOnTheFirstSync_thenOnlyEveryFewMinutes_butTheNodesEveryTime() = runBlocking {
+        val midgard = BondsFakeApi { midgard(BondsResponse.BondNode(NODE_A, "10", "Active")) }
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Active", "10")))
+        val manager = manager(midgard, thornode, FakeBondStorage())
+
+        manager.sync()
+        thornode.nodes[NODE_A] = node(NODE_A, "Active", "25")
+        time += 15_000
+        manager.sync()
+
+        assertEquals(1, midgard.calls)
+        assertEquals(listOf(Bond(NODE_A, BigInteger("25"), "Active")), manager.bonds)
+
+        time += 5 * 60_000
+        manager.sync()
+
+        assertEquals(2, midgard.calls)
+    }
+
+    @Test
+    fun sync_asksMidgardAtOnce_whenAskedTo_andAfterABondWasSentToANewNode() = runBlocking {
+        val midgard = BondsFakeApi { midgard() }
+        val thornode = NodesFakeApi(mutableMapOf(NODE_A to node(NODE_A, "Standby", "0")))
+        val manager = manager(midgard, thornode, FakeBondStorage())
+        manager.sync()
+
+        manager.requestDiscovery()
+        manager.sync()
+        assertEquals(2, midgard.calls)
+
+        manager.track(NODE_A)
+        manager.sync()
+        assertEquals(3, midgard.calls)
+    }
+
+    // an outage or a spent quota is not answered with a call every fifteen seconds
+    @Test
+    fun sync_midgardDown_isAskedAgainOnlyAfterAPause() = runBlocking {
+        val midgard = BondsFakeApi { throw IOException("midgard down") }
+        val manager = manager(midgard, NodesFakeApi(), FakeBondStorage())
+
+        manager.sync()
+        time += 15_000
+        manager.sync()
+        assertEquals(1, midgard.calls)
+
+        time += 60_000
+        manager.sync()
+        assertEquals(2, midgard.calls)
+    }
+
+    // A wallet whose nodes have never been read has an empty list, like one that is on no
+    // node. Only the second is "nothing bonded".
+    @Test
+    fun bondsKnown_isFalseUntilMidgardHasAnswered_whenNothingWasStored() = runBlocking {
+        val midgard = BondsFakeApi { throw IOException("midgard down") }
+        val manager = manager(midgard, NodesFakeApi(), FakeBondStorage())
+        assertFalse(manager.bondsKnownFlow.value)
+
+        manager.sync()
+        assertTrue(manager.bonds.isEmpty())
+        assertFalse(manager.bondsKnownFlow.value)
+
+        midgard.answer = { midgard() }
+        time += 60_000
+        manager.sync()
+        assertTrue(manager.bonds.isEmpty())
+        assertTrue(manager.bondsKnownFlow.value)
+    }
+
+    @Test
+    fun bondsKnown_isTrueWithBondsStoredEarlier_alsoWhileMidgardIsDown() {
+        val storage = FakeBondStorage(listOf(Bond(NODE_A, BigInteger.TEN, "Active")))
+
+        val manager = manager(midgardDown, NodesFakeApi(), storage)
+
+        assertTrue(manager.bondsKnownFlow.value)
+    }
+
+    // a Midgard outage must neither fail the caller's sync nor freeze the amounts
     @Test
     fun sync_midgardDown_knownNodesStillFollowTheNode() = runBlocking {
         val storage = FakeBondStorage(listOf(Bond(NODE_A, BigInteger.TEN, "Active")))

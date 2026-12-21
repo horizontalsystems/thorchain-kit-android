@@ -33,8 +33,11 @@ data class NodeInfo(
     // share of the providers' rewards kept by the operator, in basis points
     val operatorFeeBps: Int,
     val providers: List<BondProvider>,
-    // what the node has earned since the last churn; shared out among its providers at the next
-    // one. Zero for a node that is not active
+    // What the node would be paid if the churn came now; shared out among its providers at the
+    // next one. Zero for a node that is not active. It is the node's share of the whole reward
+    // pool, and the pool is not empty after a churn: what was withheld for slash points stays in
+    // it. So this is not "earned since the last churn", and no rate can be read from its size
+    // and the time since that churn.
     val currentAward: BigInteger = BigInteger.ZERO
 ) {
 

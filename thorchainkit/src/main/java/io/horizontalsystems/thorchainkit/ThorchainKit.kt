@@ -94,6 +94,11 @@ class ThorchainKit private constructor(
     val totalBonded: BigInteger
         get() = bondManager?.totalBonded ?: BigInteger.ZERO
 
+    // False while the nodes that list the address have never been read: an empty [bonds] is
+    // then the lack of an answer, not "nothing bonded".
+    val bondsKnownFlow: StateFlow<Boolean>
+        get() = bondManager?.bondsKnownFlow ?: bondsAlwaysKnownFlow
+
     val syncState: SyncState
         get() = syncer.syncState
 
@@ -152,6 +157,7 @@ class ThorchainKit private constructor(
     }
 
     fun refresh() {
+        bondManager?.requestDiscovery()
         syncer.refresh()
     }
 
@@ -335,6 +341,8 @@ class ThorchainKit private constructor(
     companion object {
 
         private val noBondsFlow: StateFlow<List<Bond>> = MutableStateFlow(emptyList())
+        // a network without bonding has no bonds, and that is known
+        private val bondsAlwaysKnownFlow: StateFlow<Boolean> = MutableStateFlow(true)
 
         fun getAddress(seed: ByteArray, network: Network): Address {
             val privateKey = Signer.privateKey(seed, network)
