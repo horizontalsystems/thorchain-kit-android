@@ -2,12 +2,20 @@ package io.horizontalsystems.thorchainkit
 
 import io.horizontalsystems.thorchainkit.transaction.TransactionSender.SendError
 import io.horizontalsystems.thorchainkit.transaction.sendAndRecord
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.Collections
 
 class SentRecordTest {
 
@@ -49,9 +57,59 @@ class SentRecordTest {
             sendAndRecord({ throw refused }) { recorded += it }
             fail("expected the refusal")
         } catch (error: IllegalStateException) {
-            assertSame(refused, error)
+            // the same refusal; with assertions on, coroutines hand over a copy that carries it
+            assertEquals(refused.message, error.message)
         }
 
         assertTrue(recorded.isEmpty())
+    }
+
+    // The user leaves the screen while the transaction is with the node. Its answer comes
+    // after; the transaction is real either way and must be in the history.
+    @Test
+    fun aSendWhoseCallerWasCancelled_isCarriedThrough_andNotedDown() = runBlocking {
+        val onWire = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<String>()
+        val recorded = Collections.synchronizedList(mutableListOf<String>())
+        val screenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val job = screenScope.launch {
+            sendAndRecord({
+                onWire.complete(Unit)
+                answer.await()
+            }) { recorded += it }
+        }
+        withTimeout(10_000) { onWire.await() }
+        screenScope.cancel()
+        answer.complete("AB12")
+        withTimeout(10_000) { job.join() }
+
+        assertEquals(listOf("AB12"), recorded.toList())
+    }
+
+    // the same when the answer is lost and the caller leaves while the kit is still asking
+    @Test
+    fun anUnknownOutcomeWhoseCallerWasCancelled_isNotedDownToo() = runBlocking {
+        val onWire = CompletableDeferred<Unit>()
+        val lost = CompletableDeferred<Unit>()
+        val recorded = Collections.synchronizedList(mutableListOf<String>())
+        val screenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val job = screenScope.launch {
+            try {
+                sendAndRecord({
+                    onWire.complete(Unit)
+                    lost.await()
+                    throw SendError.PossiblyAccepted("CD34")
+                }) { recorded += it }
+            } catch (_: SendError.PossiblyAccepted) {
+            }
+        }
+        withTimeout(10_000) { onWire.await() }
+        screenScope.cancel()
+        lost.complete(Unit)
+        withTimeout(10_000) { job.join() }
+
+        assertEquals(listOf("CD34"), recorded.toList())
     }
 }
