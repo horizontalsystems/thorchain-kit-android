@@ -6,6 +6,7 @@ import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.network.Network
 import io.horizontalsystems.thorchainkit.transaction.Signer
 import io.horizontalsystems.thorchainkit.transaction.TxBuilder
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.math.BigInteger
@@ -38,7 +39,7 @@ class WalletCoreVectorsTest {
     }
 
     @Test
-    fun signedMsgSend_matchesConfirmedMainnetTx() {
+    fun signedMsgSend_matchesConfirmedMainnetTx() = runBlocking {
         val privateKey = BigInteger("7105512f0c020a1dd759e14b865ec0125f59ac31e34d7a2807a228ed50cb343e", 16)
         val signer = Signer(privateKey)
 
@@ -74,7 +75,7 @@ class WalletCoreVectorsTest {
     }
 
     @Test
-    fun memoRoundTrip() {
+    fun memoRoundTrip() = runBlocking {
         val privateKey = BigInteger("7105512f0c020a1dd759e14b865ec0125f59ac31e34d7a2807a228ed50cb343e", 16)
         val signer = Signer(privateKey)
         val from = Signer.address(privateKey, Network.Mainnet)

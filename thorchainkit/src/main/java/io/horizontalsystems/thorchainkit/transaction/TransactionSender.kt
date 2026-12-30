@@ -7,7 +7,9 @@ import io.horizontalsystems.thorchainkit.network.BroadcastError
 import io.horizontalsystems.thorchainkit.network.Network
 import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.math.BigInteger
@@ -29,37 +31,85 @@ class TransactionSender internal constructor(
     // serializes sends: concurrent sends would fetch the same sequence and race each other
     private val sendMutex = Mutex()
 
-    suspend fun send(to: Address, amount: BigInteger, denom: String, memo: String?, signer: Signer): String {
-        val message = TxBuilder.msgSend(address, to, amount, denom)
-        return signAndBroadcast(listOf(message), memo ?: "", TxBuilder.DEFAULT_GAS_LIMIT, signer)
-    }
+    suspend fun send(to: Address, amount: BigInteger, denom: String, memo: String?, signer: ISigner): String =
+        send(to, amount, denom, memo, signer) {}
 
-    suspend fun deposit(asset: Asset, amount: BigInteger, memo: String, signer: Signer): String {
-        val message = TxBuilder.msgDeposit(asset, amount, memo, address)
-        return signAndBroadcast(listOf(message), "", TxBuilder.DEPOSIT_GAS_LIMIT, signer)
-    }
+    suspend fun deposit(asset: Asset, amount: BigInteger, memo: String, signer: ISigner): String =
+        deposit(asset, amount, memo, signer) {}
 
     // the sender must already be the node's operator or one of its whitelisted bond
     // providers, otherwise the transaction fails on-chain
-    suspend fun bond(nodeAddress: Address, amount: BigInteger, signer: Signer): String {
-        require(amount.signum() > 0) { "Bond amount must be positive: $amount" }
-
-        return deposit(network.assetResolver.assetFor(network.nativeDenom), amount, BondMemo.bond(nodeAddress), signer)
-    }
+    suspend fun bond(nodeAddress: Address, amount: BigInteger, signer: ISigner): String =
+        bond(nodeAddress, amount, signer) {}
 
     // The amount travels in the memo; thornode rejects an UNBOND that carries coins.
     // Amount 0 unbonds everything. Fails on-chain while the node is active or ready.
-    suspend fun unbond(nodeAddress: Address, amount: BigInteger, signer: Signer): String {
-        return deposit(network.assetResolver.assetFor(network.nativeDenom), BigInteger.ZERO, BondMemo.unbond(nodeAddress, amount), signer)
+    suspend fun unbond(nodeAddress: Address, amount: BigInteger, signer: ISigner): String =
+        unbond(nodeAddress, amount, signer) {}
+
+    // `record` gets the hash of a transaction that was accepted or whose outcome is unknown, see
+    // sendAndRecord. Internal, because of what it must not do: it runs under the send lock, so it
+    // would wait for ever for a send of its own, and what it throws would hide the outcome of the
+    // broadcast.
+    internal suspend fun send(
+        to: Address,
+        amount: BigInteger,
+        denom: String,
+        memo: String?,
+        signer: ISigner,
+        record: suspend (hash: String) -> Unit
+    ): String {
+        val message = TxBuilder.msgSend(address, to, amount, denom)
+        return signAndBroadcast(listOf(message), memo ?: "", TxBuilder.DEFAULT_GAS_LIMIT, signer, record)
+    }
+
+    internal suspend fun deposit(
+        asset: Asset,
+        amount: BigInteger,
+        memo: String,
+        signer: ISigner,
+        record: suspend (hash: String) -> Unit
+    ): String {
+        val message = TxBuilder.msgDeposit(asset, amount, memo, address)
+        return signAndBroadcast(listOf(message), "", TxBuilder.DEPOSIT_GAS_LIMIT, signer, record)
+    }
+
+    internal suspend fun bond(
+        nodeAddress: Address,
+        amount: BigInteger,
+        signer: ISigner,
+        record: suspend (hash: String) -> Unit
+    ): String {
+        require(amount.signum() > 0) { "Bond amount must be positive: $amount" }
+
+        return deposit(network.assetResolver.assetFor(network.nativeDenom), amount, BondMemo.bond(nodeAddress), signer, record)
+    }
+
+    internal suspend fun unbond(
+        nodeAddress: Address,
+        amount: BigInteger,
+        signer: ISigner,
+        record: suspend (hash: String) -> Unit
+    ): String {
+        return deposit(network.assetResolver.assetFor(network.nativeDenom), BigInteger.ZERO, BondMemo.unbond(nodeAddress, amount), signer, record)
     }
 
     private suspend fun signAndBroadcast(
         messages: List<com.google.protobuf.Any>,
         memo: String,
         gasLimit: Long,
-        signer: Signer
+        signer: ISigner,
+        record: suspend (hash: String) -> Unit
     ): String = sendMutex.withLock {
-        val signerAddress = Address(address.prefix, io.horizontalsystems.hdwalletkit.Utils.sha256Hash160(signer.publicKey))
+        // read once: the key that is checked against the address is the one that goes into the
+        // transaction and the one the signature is checked against
+        val publicKey = signer.publicKey.copyOf()
+
+        val signerAddress = try {
+            Signer.address(publicKey, network)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
         if (signerAddress != address) {
             throw SendError.SignerMismatch()
         }
@@ -77,14 +127,21 @@ class TransactionSender internal constructor(
             chainId = network.chainId,
             gasLimit = gasLimit,
             feeDenom = network.assetResolver.nativeDenom,
-            signer = signer
+            signer = signer,
+            publicKey = publicKey
         )
 
-        try {
-            thornodeApiProvider.broadcast(txRaw)
-        } catch (error: BroadcastAmbiguousError) {
-            resolveAmbiguousBroadcast(error)
-        }
+        // Up to here nothing is with a node, so a caller cancelled while the signer was working
+        // sends nothing. From here on the send runs to its end, see sendAndRecord.
+        currentCoroutineContext().ensureActive()
+
+        sendAndRecord({ broadcast(txRaw) }, record)
+    }
+
+    private suspend fun broadcast(txRaw: ByteArray): String = try {
+        thornodeApiProvider.broadcast(txRaw)
+    } catch (error: BroadcastAmbiguousError) {
+        resolveAmbiguousBroadcast(error)
     }
 
     // The broadcast request failed locally, but the tx may have reached the node.

@@ -8,8 +8,11 @@ import cosmos.crypto.secp256k1.Keys
 import cosmos.tx.signing.v1beta1.Signing.SignMode
 import cosmos.tx.v1beta1.TxOuterClass
 import io.horizontalsystems.hdwalletkit.Utils
+import io.horizontalsystems.thorchainkit.crypto.CompactSignature
 import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.models.Asset
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import types.MsgDepositOuterClass.MsgDeposit
 import types.MsgSendOuterClass.MsgSend
 import java.math.BigInteger
@@ -78,7 +81,9 @@ object TxBuilder {
             .build()
     }
 
-    fun buildSigned(
+    // Throws ThorchainKit.SignError when the signer returns anything but a signature of the
+    // transaction by `publicKey`, a 33-byte compressed key.
+    suspend fun buildSigned(
         messages: List<Any>,
         memo: String,
         accountNumber: Long,
@@ -89,8 +94,14 @@ object TxBuilder {
         // native settlement denom of the target chain (e.g. "rune" / "cacao"); supplied
         // by the caller since TxBuilder is chain-agnostic. Only used when feeAmount != null.
         feeDenom: String,
-        signer: Signer
+        signer: ISigner,
+        publicKey: ByteArray = signer.publicKey
     ): ByteArray {
+        // a copy: the key that goes into the transaction is the one the signature is checked
+        // against, whatever happens to the array while the signer works
+        val signerKey = publicKey.copyOf()
+        require(Signer.isPublicKey(signerKey)) { "Not a compressed secp256k1 public key" }
+
         val bodyBytes = TxOuterClass.TxBody.newBuilder()
             .addAllMessages(messages)
             .setMemo(memo)
@@ -105,7 +116,7 @@ object TxBuilder {
                             .setTypeUrl(TYPE_URL_PUB_KEY)
                             .setValue(
                                 Keys.PubKey.newBuilder()
-                                    .setKey(ByteString.copyFrom(signer.publicKey))
+                                    .setKey(ByteString.copyFrom(signerKey))
                                     .build()
                                     .toByteString()
                             )
@@ -142,7 +153,12 @@ object TxBuilder {
             .setAccountNumber(accountNumber)
             .build()
 
-        val signature = signer.sign(Utils.sha256(signDoc.toByteArray()))
+        val digest = Utils.sha256(signDoc.toByteArray())
+        // copies: the signer keeps no reference to the digest that is checked, nor to the signature
+        val signature = signer.sign(digest.copyOf()).copyOf()
+        // a caller who was cancelled meanwhile gets the cancellation, not an error of the signature
+        currentCoroutineContext().ensureActive()
+        CompactSignature.validate(signature, digest, signerKey)
 
         return TxOuterClass.TxRaw.newBuilder()
             .setBodyBytes(bodyBytes)

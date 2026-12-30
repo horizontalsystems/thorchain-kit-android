@@ -4,6 +4,7 @@ import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.models.Asset
 import io.horizontalsystems.thorchainkit.transaction.Signer
 import io.horizontalsystems.thorchainkit.transaction.TxBuilder
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -26,7 +27,7 @@ class TxBuilderTest {
     private val gasLimit = 6_000_000L
 
     @Test
-    fun buildSigned_msgSend() {
+    fun buildSigned_msgSend() = runBlocking {
         val message = TxBuilder.msgSend(from, to, BigInteger.valueOf(1_000_000), "rune")
         val txRaw = TxBuilder.buildSigned(listOf(message), "test", accountNumber, sequence, chainId, gasLimit, feeDenom = "rune", signer = signer)
 
@@ -42,7 +43,7 @@ class TxBuilderTest {
     }
 
     @Test
-    fun buildSigned_msgDeposit() {
+    fun buildSigned_msgDeposit() = runBlocking {
         val memo = "=:ETH.ETH:0x1c7b17362df9a7cc4f4a733792d81ee5b3b40331"
         val message = TxBuilder.msgDeposit(Asset.Rune, BigInteger.valueOf(1_000_000), memo, from)
         val txRaw = TxBuilder.buildSigned(listOf(message), "", accountNumber, sequence, chainId, gasLimit, feeDenom = "rune", signer = signer)
