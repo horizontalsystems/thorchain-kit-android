@@ -31,51 +31,65 @@ class TransactionSender internal constructor(
     // serializes sends: concurrent sends would fetch the same sequence and race each other
     private val sendMutex = Mutex()
 
+    suspend fun send(to: Address, amount: BigInteger, denom: String, memo: String?, signer: ISigner): String =
+        send(to, amount, denom, memo, signer) {}
+
+    suspend fun deposit(asset: Asset, amount: BigInteger, memo: String, signer: ISigner): String =
+        deposit(asset, amount, memo, signer) {}
+
+    // the sender must already be the node's operator or one of its whitelisted bond
+    // providers, otherwise the transaction fails on-chain
+    suspend fun bond(nodeAddress: Address, amount: BigInteger, signer: ISigner): String =
+        bond(nodeAddress, amount, signer) {}
+
+    // The amount travels in the memo; thornode rejects an UNBOND that carries coins.
+    // Amount 0 unbonds everything. Fails on-chain while the node is active or ready.
+    suspend fun unbond(nodeAddress: Address, amount: BigInteger, signer: ISigner): String =
+        unbond(nodeAddress, amount, signer) {}
+
     // `record` gets the hash of a transaction that was accepted or whose outcome is unknown, see
-    // sendAndRecord.
-    suspend fun send(
+    // sendAndRecord. Internal, because of what it must not do: it runs under the send lock, so it
+    // would wait for ever for a send of its own, and what it throws would hide the outcome of the
+    // broadcast.
+    internal suspend fun send(
         to: Address,
         amount: BigInteger,
         denom: String,
         memo: String?,
         signer: ISigner,
-        record: suspend (hash: String) -> Unit = {}
+        record: suspend (hash: String) -> Unit
     ): String {
         val message = TxBuilder.msgSend(address, to, amount, denom)
         return signAndBroadcast(listOf(message), memo ?: "", TxBuilder.DEFAULT_GAS_LIMIT, signer, record)
     }
 
-    suspend fun deposit(
+    internal suspend fun deposit(
         asset: Asset,
         amount: BigInteger,
         memo: String,
         signer: ISigner,
-        record: suspend (hash: String) -> Unit = {}
+        record: suspend (hash: String) -> Unit
     ): String {
         val message = TxBuilder.msgDeposit(asset, amount, memo, address)
         return signAndBroadcast(listOf(message), "", TxBuilder.DEPOSIT_GAS_LIMIT, signer, record)
     }
 
-    // the sender must already be the node's operator or one of its whitelisted bond
-    // providers, otherwise the transaction fails on-chain
-    suspend fun bond(
+    internal suspend fun bond(
         nodeAddress: Address,
         amount: BigInteger,
         signer: ISigner,
-        record: suspend (hash: String) -> Unit = {}
+        record: suspend (hash: String) -> Unit
     ): String {
         require(amount.signum() > 0) { "Bond amount must be positive: $amount" }
 
         return deposit(network.assetResolver.assetFor(network.nativeDenom), amount, BondMemo.bond(nodeAddress), signer, record)
     }
 
-    // The amount travels in the memo; thornode rejects an UNBOND that carries coins.
-    // Amount 0 unbonds everything. Fails on-chain while the node is active or ready.
-    suspend fun unbond(
+    internal suspend fun unbond(
         nodeAddress: Address,
         amount: BigInteger,
         signer: ISigner,
-        record: suspend (hash: String) -> Unit = {}
+        record: suspend (hash: String) -> Unit
     ): String {
         return deposit(network.assetResolver.assetFor(network.nativeDenom), BigInteger.ZERO, BondMemo.unbond(nodeAddress, amount), signer, record)
     }

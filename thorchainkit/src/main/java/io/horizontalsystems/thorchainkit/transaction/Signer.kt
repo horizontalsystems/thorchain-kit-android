@@ -49,7 +49,7 @@ class Signer(
             return Address.fromPublicKey(publicKey, network)
         }
 
-        private fun isPublicKey(publicKey: ByteArray): Boolean {
+        internal fun isPublicKey(publicKey: ByteArray): Boolean {
             if (publicKey.size != 33) return false
 
             return try {

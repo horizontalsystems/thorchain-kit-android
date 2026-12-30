@@ -1,6 +1,7 @@
 package io.horizontalsystems.thorchainkit
 
 import com.google.gson.JsonParser
+import fr.acinq.secp256k1.Secp256k1
 import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.network.AccountResponse
 import io.horizontalsystems.thorchainkit.network.BroadcastRequest
@@ -12,11 +13,12 @@ import io.horizontalsystems.thorchainkit.network.TxResponse
 import io.horizontalsystems.thorchainkit.transaction.ISigner
 import io.horizontalsystems.thorchainkit.transaction.Signer
 import io.horizontalsystems.thorchainkit.transaction.TransactionSender
+import io.horizontalsystems.thorchainkit.transaction.TxBuilder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -28,6 +30,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.math.BigInteger
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.Collections
 
@@ -36,7 +39,10 @@ private const val SENDER = "thor1gm00vwsfcp48enm4uv9e5dhm37jtd0ye27wrx0"
 
 private val curveOrder = BigInteger("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141", 16)
 
-private class RecordingApi(private val broadcastFailure: IOException? = null) : FakeThornodeApi() {
+private class RecordingApi(
+    private val broadcastFailure: IOException? = null,
+    private val whileBroadcasting: suspend () -> Unit = {}
+) : FakeThornodeApi() {
     val broadcasts: MutableList<ByteArray> = Collections.synchronizedList(mutableListOf())
 
     override suspend fun account(address: String): AccountResponse =
@@ -48,6 +54,7 @@ private class RecordingApi(private val broadcastFailure: IOException? = null) : 
 
     override suspend fun broadcast(request: BroadcastRequest): BroadcastResponse {
         broadcasts += Base64.getDecoder().decode(request.txBytes)
+        whileBroadcasting()
         broadcastFailure?.let { throw it }
         return BroadcastResponse(TxResponse(height = "0", txhash = null, codespace = null, code = 0, rawLog = null))
     }
@@ -166,13 +173,99 @@ class ExternalSignerTest {
                 }
             })
         }
-        withTimeout(10_000) { asked.await() }
-        job.cancel()
-        answer.complete(Unit)
-        withTimeout(10_000) { job.cancelAndJoin() }
+        cancelOnceReached(job, asked, answer)
 
         assertTrue(api.broadcasts.isEmpty())
         assertTrue(recorded.isEmpty())
+    }
+
+    // The user left: what the signer answers after that is of no interest, not even as an error.
+    @Test
+    fun callerCancelledWhileSigning_isCancelled_whateverTheSignerReturns() = runBlocking {
+        val asked = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        var thrown: Throwable? = null
+
+        val job = launch(Dispatchers.IO) {
+            try {
+                send(RecordingApi(), signer {
+                    withContext(NonCancellable) {
+                        asked.complete(Unit)
+                        answer.await()
+                        ByteArray(0)
+                    }
+                })
+            } catch (error: Throwable) {
+                thrown = error
+            }
+        }
+        cancelOnceReached(job, asked, answer)
+
+        assertTrue("$thrown", thrown is CancellationException)
+    }
+
+    // The transaction is with the node: it is real whether or not the user waits for the answer.
+    @Test
+    fun callerCancelledWhileBroadcasting_theTransactionIsRecordedOnce() = runBlocking {
+        val onWire = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        val api = RecordingApi {
+            onWire.complete(Unit)
+            answer.await()
+        }
+
+        val job = launch(Dispatchers.IO) { send(api, kitSigner) }
+        cancelOnceReached(job, onWire, answer)
+
+        val hash = MessageDigest.getInstance("SHA-256").digest(api.broadcasts.single()).joinToString("") { "%02X".format(it) }
+        assertEquals(listOf(hash), recorded)
+    }
+
+    @Test
+    fun keyChangedWhileSigning_doesNotChangeTheTransaction() = runBlocking {
+        val publicKey = kitSigner.publicKey.copyOf()
+
+        val transaction = build(signer { publicKey.fill(0); kitSigner.sign(it) }, publicKey)
+
+        assertArrayEquals(build(kitSigner, kitSigner.publicKey), transaction)
+    }
+
+    @Test
+    fun keyThatIsNotACompressedPoint_isNotAskedToSign() {
+        val uncompressed = Secp256k1.get().pubkeyParse(kitSigner.publicKey)
+
+        assertEquals(65, uncompressed.size)
+        for (publicKey in listOf(uncompressed, ByteArray(33), ByteArray(0))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { build(signer { error("asked to sign") }, publicKey) }
+            }
+        }
+    }
+
+    private suspend fun build(signer: ISigner, publicKey: ByteArray): ByteArray =
+        TxBuilder.buildSigned(
+            listOf(TxBuilder.msgSend(address, address, BigInteger.ONE, "rune")),
+            memo = "",
+            accountNumber = 1,
+            sequence = 1,
+            chainId = Network.Mainnet.chainId,
+            gasLimit = 1,
+            feeDenom = "rune",
+            signer = signer,
+            publicKey = publicKey
+        )
+
+    // Cancels `job` at the point where it completed `reached`, then lets it go on with `release`,
+    // which it waits for without noticing the cancellation. It is released in any case: a job that
+    // is late would otherwise keep the test waiting for ever.
+    private suspend fun cancelOnceReached(job: Job, reached: CompletableDeferred<Unit>, release: CompletableDeferred<Unit>) {
+        try {
+            withTimeout(10_000) { reached.await() }
+        } finally {
+            job.cancel()
+            release.complete(Unit)
+        }
+        withTimeout(10_000) { job.join() }
     }
 
     @Test
