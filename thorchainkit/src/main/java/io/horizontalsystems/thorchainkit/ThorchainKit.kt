@@ -20,9 +20,9 @@ import io.horizontalsystems.thorchainkit.sync.SyncTimer
 import io.horizontalsystems.thorchainkit.sync.Syncer
 import io.horizontalsystems.thorchainkit.sync.TransactionSyncer
 import io.horizontalsystems.thorchainkit.transaction.BondMemo
+import io.horizontalsystems.thorchainkit.transaction.ISigner
 import io.horizontalsystems.thorchainkit.transaction.Signer
 import io.horizontalsystems.thorchainkit.transaction.TransactionSender
-import io.horizontalsystems.thorchainkit.transaction.sendAndRecord
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -170,11 +170,11 @@ class ThorchainKit private constructor(
         amount: BigInteger,
         denom: String = network.assetResolver.nativeDenom,
         memo: String? = null,
-        signer: Signer
+        signer: ISigner
     ): String {
         require(to.prefix == network.addressPrefix) { "Address prefix mismatch: ${to.prefix}" }
 
-        return sent({ transactionSender.send(to, amount, denom, memo, signer) }) { txHash ->
+        return sent({ record -> transactionSender.send(to, amount, denom, memo, signer, record) }) { txHash ->
             // Only the native asset: its Midgard notation is known, and the record must name
             // the asset exactly as Midgard will, or consumers see two different transfers.
             if (denom == network.nativeDenom) {
@@ -193,7 +193,7 @@ class ThorchainKit private constructor(
         asset: Asset,
         amount: BigInteger,
         memo: String,
-        signer: Signer
+        signer: ISigner
     ): String {
         val txHash = transactionSender.deposit(asset, amount, memo, signer)
         refresh()
@@ -218,11 +218,11 @@ class ThorchainKit private constructor(
     // Adds `amount` of the native asset to the node's bond. Only the node's operator and
     // the bond providers it whitelisted can bond — check NodeInfo.isBondProvider first,
     // a bond from anyone else fails on-chain.
-    suspend fun bond(nodeAddress: Address, amount: BigInteger, signer: Signer): String {
+    suspend fun bond(nodeAddress: Address, amount: BigInteger, signer: ISigner): String {
         require(network.supportsBonding) { "Bonding is not supported on $network" }
         require(nodeAddress.prefix == network.addressPrefix) { "Address prefix mismatch: ${nodeAddress.prefix}" }
 
-        return sent({ transactionSender.bond(nodeAddress, amount, signer) }) { txHash ->
+        return sent({ record -> transactionSender.bond(nodeAddress, amount, signer, record) }) { txHash ->
             bondManager?.track(nodeAddress.toString())
             recordSent(
                 hash = txHash,
@@ -236,11 +236,11 @@ class ThorchainKit private constructor(
 
     // Returns `amount` of the wallet's bond on the node; 0 returns all of it. Fails
     // on-chain while the node is active or ready — check NodeStatus.canUnbond first.
-    suspend fun unbond(nodeAddress: Address, amount: BigInteger, signer: Signer): String {
+    suspend fun unbond(nodeAddress: Address, amount: BigInteger, signer: ISigner): String {
         require(network.supportsBonding) { "Bonding is not supported on $network" }
         require(nodeAddress.prefix == network.addressPrefix) { "Address prefix mismatch: ${nodeAddress.prefix}" }
 
-        return sent({ transactionSender.unbond(nodeAddress, amount, signer) }) { txHash ->
+        return sent({ record -> transactionSender.unbond(nodeAddress, amount, signer, record) }) { txHash ->
             // What comes back is known only once the node has processed it. Until then the
             // record carries what is expected: the requested amount, or for "everything"
             // (amount 0) the bond last seen on the node — a 0 would read as nothing returned.
@@ -268,9 +268,12 @@ class ThorchainKit private constructor(
 
     // A broadcast with its bookkeeping. The transaction is noted down, and the balances and
     // history read again, whether it was accepted or its outcome is unknown: see sendAndRecord.
-    private suspend fun sent(send: suspend () -> String, record: suspend (hash: String) -> Unit): String {
+    private suspend fun sent(
+        send: suspend (record: suspend (hash: String) -> Unit) -> String,
+        record: suspend (hash: String) -> Unit
+    ): String {
         try {
-            return sendAndRecord(send, record)
+            return send(record)
         } finally {
             refresh()
         }
@@ -336,6 +339,16 @@ class ThorchainKit private constructor(
     sealed class SyncError : Throwable() {
         class NotStarted : SyncError()
         class NoNetworkConnection : SyncError()
+    }
+
+    // The signer returned something the kit cannot use. Nothing was broadcast or recorded.
+    sealed class SignError(message: String) : Exception(message) {
+        // the signature is not the 64 bytes of a compact `r | s` signature
+        class InvalidSignatureLength : SignError("Signer returned a signature of the wrong length")
+
+        // the signature has a high `s`, or was not made by the signer's public key over the digest
+        // the kit asked to sign
+        class InvalidSignature : SignError("Signer returned an invalid signature")
     }
 
     companion object {

@@ -8,6 +8,7 @@ import cosmos.crypto.secp256k1.Keys
 import cosmos.tx.signing.v1beta1.Signing.SignMode
 import cosmos.tx.v1beta1.TxOuterClass
 import io.horizontalsystems.hdwalletkit.Utils
+import io.horizontalsystems.thorchainkit.crypto.CompactSignature
 import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.models.Asset
 import types.MsgDepositOuterClass.MsgDeposit
@@ -78,7 +79,9 @@ object TxBuilder {
             .build()
     }
 
-    fun buildSigned(
+    // Throws ThorchainKit.SignError when the signer returns anything but a signature of the
+    // transaction by `publicKey`.
+    suspend fun buildSigned(
         messages: List<Any>,
         memo: String,
         accountNumber: Long,
@@ -89,7 +92,9 @@ object TxBuilder {
         // native settlement denom of the target chain (e.g. "rune" / "cacao"); supplied
         // by the caller since TxBuilder is chain-agnostic. Only used when feeAmount != null.
         feeDenom: String,
-        signer: Signer
+        signer: ISigner,
+        // read once: the key that goes into the transaction is the one the signature is checked against
+        publicKey: ByteArray = signer.publicKey.copyOf()
     ): ByteArray {
         val bodyBytes = TxOuterClass.TxBody.newBuilder()
             .addAllMessages(messages)
@@ -105,7 +110,7 @@ object TxBuilder {
                             .setTypeUrl(TYPE_URL_PUB_KEY)
                             .setValue(
                                 Keys.PubKey.newBuilder()
-                                    .setKey(ByteString.copyFrom(signer.publicKey))
+                                    .setKey(ByteString.copyFrom(publicKey))
                                     .build()
                                     .toByteString()
                             )
@@ -142,7 +147,10 @@ object TxBuilder {
             .setAccountNumber(accountNumber)
             .build()
 
-        val signature = signer.sign(Utils.sha256(signDoc.toByteArray()))
+        val digest = Utils.sha256(signDoc.toByteArray())
+        // copies: the signer keeps no reference to the digest that is checked, nor to the signature
+        val signature = signer.sign(digest.copyOf()).copyOf()
+        CompactSignature.validate(signature, digest, publicKey)
 
         return TxOuterClass.TxRaw.newBuilder()
             .setBodyBytes(bodyBytes)

@@ -4,8 +4,10 @@ import fr.acinq.secp256k1.Secp256k1
 import io.horizontalsystems.hdwalletkit.Mnemonic
 import io.horizontalsystems.thorchainkit.network.Network
 import io.horizontalsystems.thorchainkit.transaction.Signer
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -43,7 +45,7 @@ class SignerTest {
     }
 
     @Test
-    fun sign() {
+    fun sign() = runBlocking {
         val signer = Signer.getInstance(seed, Network.Mainnet)
         val digest = ByteArray(32) { it.toByte() }
 
@@ -54,10 +56,33 @@ class SignerTest {
     }
 
     @Test
-    fun sign_deterministic() {
+    fun sign_deterministic() = runBlocking {
         val signer = Signer.getInstance(seed, Network.Mainnet)
         val digest = ByteArray(32) { 7 }
 
         assertArrayEquals(signer.sign(digest), signer.sign(digest))
+    }
+
+    @Test
+    fun addressOfPublicKey() {
+        val publicKey = expectedPublicKey.hexToBytes()
+
+        assertEquals(expectedAddress, Signer.address(publicKey, Network.Mainnet).toString())
+        assertEquals(
+            Signer.address(Signer.privateKey(seed, Network.MayaMainnet), Network.MayaMainnet),
+            Signer.address(publicKey, Network.MayaMainnet)
+        )
+    }
+
+    // 33 arbitrary bytes would give a valid-looking address that nobody can spend from
+    @Test
+    fun addressOfBytesThatAreNoPublicKey_refused() {
+        val key = expectedPublicKey.hexToBytes()
+        // x = 5 is the x coordinate of no point of the curve
+        val offCurve = byteArrayOf(2) + ByteArray(31) + byteArrayOf(5)
+
+        for (bytes in listOf(ByteArray(33), offCurve, key.copyOf(32), byteArrayOf(4) + key.copyOfRange(1, 33))) {
+            assertThrows(IllegalArgumentException::class.java) { Signer.address(bytes, Network.Mainnet) }
+        }
     }
 }

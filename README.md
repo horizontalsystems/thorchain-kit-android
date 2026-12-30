@@ -63,6 +63,31 @@ seconds even when the indexer runs behind.
 
 Not available on Maya (`Network.supportsBonding`).
 
+## Signing
+
+The kit never needs a seed or a private key. It is created from an address, and `send`,
+`deposit`, `bond` and `unbond` take an `ISigner`:
+
+```kotlin
+interface ISigner {
+    val publicKey: ByteArray
+    suspend fun sign(digest: ByteArray): ByteArray
+}
+```
+
+- `publicKey` is the 33-byte compressed secp256k1 key. It must derive the kit's address,
+  otherwise the send fails with `SendError.SignerMismatch` before anything is fetched or
+  signed. `Signer.address(publicKey, network)` gives the address of a key.
+- `sign(digest)` receives the SHA-256 of the `SignDoc` and returns the 64-byte compact
+  signature `r | s` with a low `s`.
+- The kit checks the signature before the broadcast: `ThorchainKit.SignError` means that
+  nothing was sent.
+- An error the signer throws reaches the caller unchanged, and nothing is sent. The same
+  holds for a caller cancelled before the broadcast; once it has started, the send runs to
+  its end.
+
+`Signer` is an implementation that holds the private key in memory.
+
 ## Sent transactions
 
 A native-asset send, a bond and an unbond are recorded as pending the moment they are
